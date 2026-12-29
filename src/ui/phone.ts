@@ -1,6 +1,7 @@
+import type { CanvasTexture } from 'three';
 import { PRESET_REPLIES } from '../game/chatScripts';
 import type { OrderPlan } from '../game/orders';
-import type { OrderDef } from '../types';
+import type { OrderDef, Vec2 } from '../types';
 import { MiniMap } from '../world/minimap';
 
 const rupiah = (n: number): string => `Rp ${Math.round(n).toLocaleString('id-ID')}`;
@@ -20,10 +21,17 @@ export class PhoneUI {
   private readonly replyGrid: HTMLElement;
   private readonly mapCanvas: HTMLCanvasElement;
   private miniMap: MiniMap | null = null;
+  private domCtx: CanvasRenderingContext2D | null = null;
+  private phoneCanvas: HTMLCanvasElement | null = null;
+  private phoneCtx: CanvasRenderingContext2D | null = null;
+  private phoneTex: CanvasTexture | null = null;
+  private phoneFlip = 0;
   private popupEl: HTMLElement | null = null;
   private typingEl: HTMLElement | null = null;
   private replyHandler: ((id: string) => void) | null = null;
   private onReplyOffered: ((offered: boolean) => void) | null = null;
+  /** dev/param helper: force one tab to stay active (e.g. '?maptab' screenshots) */
+  stickyTab: 'order' | 'chat' | 'map' | null = null;
 
   constructor(private readonly root: HTMLElement) {
     root.innerHTML = `
@@ -57,6 +65,18 @@ export class PhoneUI {
 
   attachMap(miniMap: MiniMap): void {
     this.miniMap = miniMap;
+    this.domCtx = this.mapCanvas.getContext('2d');
+  }
+
+  /** the diegetic phone on the handlebar holder — same map data, live */
+  attachPhoneScreen(canvas: HTMLCanvasElement, tex: CanvasTexture): void {
+    this.phoneCanvas = canvas;
+    this.phoneCtx = canvas.getContext('2d');
+    this.phoneTex = tex;
+  }
+
+  setRoute(route: Vec2[] | null, pickup: Vec2 | null, dest: Vec2 | null): void {
+    this.miniMap?.setRoute(route, pickup, dest);
   }
 
   get mapCanvasEl(): HTMLCanvasElement {
@@ -64,12 +84,13 @@ export class PhoneUI {
   }
 
   private openTab(tab: 'order' | 'chat' | 'map'): void {
+    const target = this.stickyTab ?? tab;
     void tab;
     this.root.querySelectorAll('.phone-tabs button').forEach((b) => {
-      b.classList.toggle('active', (b as HTMLElement).dataset.tab === tab);
+      b.classList.toggle('active', (b as HTMLElement).dataset.tab === target);
     });
     for (const t of ['order', 'chat', 'map'] as const) {
-      document.getElementById(`tab-${t}`)!.classList.toggle('hidden', t !== tab);
+      document.getElementById(`tab-${t}`)!.classList.toggle('hidden', t !== target);
     }
   }
 
@@ -159,8 +180,25 @@ export class PhoneUI {
     if (el) el.textContent = street || '—';
   }
 
-  drawMap(player: { x: number; z: number; yaw: number }, t: number): void {
-    this.miniMap?.draw(player, t);
+  /** draws the DOM map widget (when open) and the diegetic 3D phone screen */
+  updateMaps(player: { x: number; z: number; yaw: number }, t: number): void {
+    if (this.miniMap && this.domCtx) {
+      this.miniMap.render(this.domCtx, this.mapCanvas.width, this.mapCanvas.height, player, t, 'dom');
+    }
+    if (this.miniMap && this.phoneCtx && this.phoneCanvas) {
+      this.phoneFlip ^= 1;
+      if (this.phoneFlip === 0) {
+        this.miniMap.render(this.phoneCtx, this.phoneCanvas.width, this.phoneCanvas.height, player, t, 'phone');
+        // app identity bars over the map
+        this.phoneCtx.fillStyle = '#37d67a';
+        this.phoneCtx.fillRect(0, 0, this.phoneCanvas.width, 4);
+        this.phoneCtx.fillStyle = '#101820';
+        this.phoneCtx.fillRect(0, this.phoneCanvas.height - 8, this.phoneCanvas.width, 8);
+        this.phoneCtx.fillStyle = '#2fbf71';
+        this.phoneCtx.fillRect(4, this.phoneCanvas.height - 6, 24, 3);
+        if (this.phoneTex) this.phoneTex.needsUpdate = true;
+      }
+    }
   }
 
   // ---- Chat ----

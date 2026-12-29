@@ -67,8 +67,9 @@ async function boot(): Promise<void> {
   const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 1400);
   camera.rotation.order = 'YXZ';
 
-  const miniMap = new MiniMap(phone.mapCanvasEl, data.roads, city.bounds);
+  const miniMap = new MiniMap(city.bounds, data.roads);
   phone.attachMap(miniMap);
+  phone.attachPhoneScreen(bike.phoneScreen.canvas, bike.phoneScreen.tex);
 
   const ambient = new Ambient(scene, audio, () => Math.random());
   let night = new NightController({
@@ -80,6 +81,10 @@ async function boot(): Promise<void> {
   screens.showTitle(bestScore(), () => startNight(true));
   if (params.has('skipmenu')) {
     startNight(false); // dev helper: http://localhost:5173/?skipmenu
+  }
+  if (params.has('maptab')) {
+    phone.focusTab('map'); // dev helper: langsung buka tab peta untuk screenshot
+    phone.stickyTab = 'map';
   }
   const AUTOTEST = params.has('autotest'); // accept first order + teleport to pickup
   const LOOK = params.has('look'); // force looking back at the passenger
@@ -220,9 +225,7 @@ async function boot(): Promise<void> {
       }
     }
 
-    if (phone.isOpen) {
-      miniMap.draw({ x: bike.pos.x, z: bike.pos.z, yaw: bike.yaw }, clock.elapsedTime);
-    }
+    phone.updateMaps({ x: bike.pos.x, z: bike.pos.z, yaw: bike.yaw }, clock.elapsedTime);
 
     debugTimer -= dt;
     fps = fps * 0.95 + (1 / Math.max(dt, 1e-4)) * 0.05;

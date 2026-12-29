@@ -161,6 +161,7 @@ export class NightController {
     this.phase = 'resolved';
     this.phaseT = delay;
     this.deadlineActive = false;
+    this.d.phone.setRoute(null, null, null);
     this.hideBeacon();
   }
 
@@ -208,6 +209,7 @@ export class NightController {
     this.lateFlagged = false;
     this.d.phone.clearChat();
     this.d.phone.showAccepted(plan.def, { onCancel: () => this.cancelOrder() });
+    this.d.phone.setRoute(plan.routeToPickup, plan.def.pickup, null);
     this.setBeacon(plan.def.pickup);
     this.queueSteps(plan.script.onAccept);
     this.d.audio.notif();
@@ -460,6 +462,7 @@ export class NightController {
             if (p2) {
               this.phase = 'delivery';
               this.d.phone.revealDestination(p2.def);
+              this.d.phone.setRoute(p2.routeToDest, null, p2.def.dest);
               this.setBeacon(p2.def.dest);
               this.queueSteps(p2.script.onSeated);
               this.repliesPending = true;

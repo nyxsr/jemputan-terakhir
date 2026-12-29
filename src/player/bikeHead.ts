@@ -4,6 +4,9 @@ export interface BikeHead {
   group: THREE.Group;
   /** the glowing ojol-app screen on the phone holder (multiply via .color) */
   phoneScreenMat: THREE.MeshBasicMaterial;
+  /** diegetic phone screen canvas — PhoneUI draws the live nav map into it */
+  phoneScreenCanvas: HTMLCanvasElement;
+  phoneScreenTex: THREE.CanvasTexture;
   /** redraw the analog speedometer face with the current km/h */
   drawSpeedo: (kmh: number) => void;
 }
@@ -193,50 +196,16 @@ export function buildBikeHead(mirrorTexture: THREE.Texture): BikeHead {
   phoneBody.position.z = 0.008;
   phoneRig.add(phoneBody);
 
-  // glowing ojol-app screen — tiny pixelated canvas texture
+  // screen of the mounted phone — PhoneUI draws the live nav map (MiniMap)
+  // into this canvas, so the diegetic device matches the DOM phone widget
   const cnv = document.createElement('canvas');
   cnv.width = 64;
   cnv.height = 96;
-  const ctx = cnv.getContext('2d')!;
-  const drawPhoneScreen = (): void => {
-    ctx.fillStyle = '#0a1016';
-    ctx.fillRect(0, 0, 64, 96);
-    ctx.fillStyle = '#37d67a';
-    ctx.fillRect(0, 0, 64, 11);
-    ctx.fillStyle = '#dfffe9';
-    ctx.beginPath();
-    ctx.arc(9, 5.5, 2.4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#1d2632';
-    ctx.lineWidth = 2;
-    for (let i = 0; i < 4; i++) {
-      ctx.beginPath();
-      ctx.moveTo(0, 20 + i * 18);
-      ctx.lineTo(64, 26 + i * 18);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(10 + i * 16, 12);
-      ctx.lineTo(6 + i * 16, 86);
-      ctx.stroke();
-    }
-    ctx.strokeStyle = '#37d67a';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(12, 78);
-    ctx.lineTo(26, 54);
-    ctx.lineTo(44, 60);
-    ctx.lineTo(52, 34);
-    ctx.stroke();
-    ctx.fillStyle = '#e2b93b';
-    ctx.beginPath();
-    ctx.arc(52, 34, 3.4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#101820';
-    ctx.fillRect(0, 84, 64, 12);
-    ctx.fillStyle = '#2fbf71';
-    ctx.fillRect(6, 88, 30, 4);
-  };
-  drawPhoneScreen();
+  const cctx = cnv.getContext('2d')!;
+  cctx.fillStyle = '#081009';
+  cctx.fillRect(0, 0, 64, 96);
+  cctx.fillStyle = '#37d67a';
+  cctx.fillRect(0, 0, 64, 5);
 
   const phoneTex = new THREE.CanvasTexture(cnv);
   phoneTex.colorSpace = THREE.SRGBColorSpace;
@@ -284,5 +253,5 @@ export function buildBikeHead(mirrorTexture: THREE.Texture): BikeHead {
   topWing.rotation.x = -0.55;
   group.add(topWing);
 
-  return { group, phoneScreenMat, drawSpeedo };
+  return { group, phoneScreenMat, phoneScreenCanvas: cnv, phoneScreenTex: phoneTex, drawSpeedo };
 }

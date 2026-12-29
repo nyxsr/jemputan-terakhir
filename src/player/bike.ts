@@ -20,6 +20,8 @@ export class Bike {
   private readonly mirrorRT: THREE.WebGLRenderTarget;
   private readonly headlight: THREE.SpotLight;
   private readonly phoneScreenMat: THREE.MeshBasicMaterial;
+  private readonly phoneScreenCanvas: HTMLCanvasElement;
+  private readonly phoneScreenTex: THREE.CanvasTexture;
   private speedoDraw: ((kmh: number) => void) | null = null;
   private phoneLit = 0;
   private phoneLitTarget = 0.5;
@@ -52,6 +54,8 @@ export class Bike {
     const head = buildBikeHead(this.mirrorRT.texture);
     this.group.add(head.group);
     this.phoneScreenMat = head.phoneScreenMat;
+    this.phoneScreenCanvas = head.phoneScreenCanvas;
+    this.phoneScreenTex = head.phoneScreenTex;
     this.speedoDraw = head.drawSpeedo;
 
     this.mirrorCam = new THREE.PerspectiveCamera(60, aspect, 0.2, 160);
@@ -73,6 +77,10 @@ export class Bike {
   /** diegetic phone screen on the left handlebar — bright when the phone UI is open */
   setPhoneLit(lit: boolean): void {
     this.phoneLitTarget = lit ? 1 : 0.5;
+  }
+
+  get phoneScreen(): { canvas: HTMLCanvasElement; tex: THREE.CanvasTexture } {
+    return { canvas: this.phoneScreenCanvas, tex: this.phoneScreenTex };
   }
 
   reset(x: number, z: number, yaw: number): void {
