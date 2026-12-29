@@ -1,0 +1,179 @@
+import * as THREE from 'three';
+import { PLAYER } from '../constants';
+import type { Input } from '../input';
+import type { City } from '../world/city';
+
+export interface CamPose {
+  pos: THREE.Vector3;
+  yaw: number;
+  pitch: number;
+  roll: number;
+}
+
+export class Bike {
+  readonly pos = new THREE.Vector3();
+  yaw = 0;
+  speed = 0;
+  readonly group = new THREE.Group();
+  private readonly mirrorCam: THREE.PerspectiveCamera;
+  private readonly mirrorRT: THREE.WebGLRenderTarget;
+  private readonly headlight: THREE.SpotLight;
+  private lean = 0;
+  private shake = 0;
+  private lookBack = 0;
+  private bobPhase = 0;
+  private steerSmooth = 0;
+  /** dev/diagnostic overrides for aerial screenshots */
+  camHeightOverride: number | null = null;
+  camPitchOverride: number | null = null;
+
+  constructor(x: number, z: number, yaw: number, aspect: number) {
+    this.pos.set(x, 0, z);
+    this.yaw = yaw;
+
+    // headlight
+    this.headlight = new THREE.SpotLight(0xf8f3e0, 90, 90, 0.46, 0.55, 1.0);
+    this.headlight.position.set(0, 1.35, -0.4);
+    this.headlight.target.position.set(0, 0.3, -16);
+    this.group.add(this.headlight);
+    this.group.add(this.headlight.target);
+
+    // rearview mirrors (two small quads sharing one render target)
+    this.mirrorRT = new THREE.WebGLRenderTarget(256, 128, { depthBuffer: true });
+    this.mirrorRT.texture.wrapS = THREE.RepeatWrapping;
+    this.mirrorRT.texture.repeat.x = -1;
+    this.mirrorRT.texture.offset.x = 1;
+    const mirrorMat = new THREE.MeshBasicMaterial({ map: this.mirrorRT.texture });
+    for (const sx of [-0.31, 0.31]) {
+      const quad = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 0.13), mirrorMat);
+      quad.position.set(sx, 1.14, -0.34);
+      quad.rotation.set(-0.18, 0, sx > 0 ? -0.22 : 0.22);
+      this.group.add(quad);
+    }
+    this.mirrorCam = new THREE.PerspectiveCamera(60, aspect, 0.2, 160);
+    this.mirrorCam.rotation.order = 'YXZ';
+  }
+
+  get mirrorCamera(): THREE.PerspectiveCamera {
+    return this.mirrorCam;
+  }
+
+  get mirrorTarget(): THREE.WebGLRenderTarget {
+    return this.mirrorRT;
+  }
+
+  addShake(amount: number): void {
+    this.shake = Math.min(1.2, this.shake + amount);
+  }
+
+  reset(x: number, z: number, yaw: number): void {
+    this.pos.set(x, 0, z);
+    this.yaw = yaw;
+    this.speed = 0;
+    this.lean = 0;
+    this.shake = 0;
+    this.lookBack = 0;
+    this.bobPhase = 0;
+    this.steerSmooth = 0;
+    this.group.position.copy(this.pos);
+    this.group.rotation.y = this.yaw;
+  }
+
+  /** Returns true on a fresh hard collision (for thud sfx). */
+  update(dt: number, input: Input, city: City): boolean {
+    const throttle = input.isDown('KeyW') ? 1 : 0;
+    const braking = input.isDown('Space');
+    const reverse = input.isDown('KeyS');
+    const steerTarget = (input.isDown('KeyA') ? 1 : 0) - (input.isDown('KeyD') ? 1 : 0);
+
+    this.steerSmooth += (steerTarget - this.steerSmooth) * Math.min(1, dt * 9);
+    const speedFrac = Math.min(1, Math.abs(this.speed) / PLAYER.maxSpeed);
+
+    // longitudinal
+    if (braking) {
+      this.speed -= Math.sign(this.speed) * PLAYER.brakeDecel * dt;
+      if (Math.abs(this.speed) < 0.4) this.speed = 0;
+    } else if (reverse) {
+      this.speed -= PLAYER.accel * 0.7 * dt;
+    } else if (throttle) {
+      this.speed += PLAYER.accel * dt;
+    }
+    // drag
+    const drag = (PLAYER.dragBase + PLAYER.dragQuad * Math.abs(this.speed)) * dt;
+    this.speed -= Math.sign(this.speed) * Math.min(Math.abs(this.speed), drag);
+    this.speed = Math.max(PLAYER.maxReverse, Math.min(PLAYER.maxSpeed, this.speed));
+
+    // steering
+    const yawRate = this.steerSmooth * Math.min(PLAYER.steerMax, PLAYER.steerLow + Math.abs(this.speed) * 0.32);
+    this.yaw += yawRate * dt * (this.speed < -0.2 ? -1 : 1);
+    this.lean += (this.steerSmooth * speedFrac * PLAYER.leanMax - this.lean) * Math.min(1, dt * 6);
+
+    // integrate
+    const fx = -Math.sin(this.yaw);
+    const fz = -Math.cos(this.yaw);
+    this.pos.x += fx * this.speed * dt;
+    this.pos.z += fz * this.speed * dt;
+
+    // collisions
+    let hit = false;
+    const push = city.collide(this.pos.x, this.pos.z, PLAYER.collideRadius);
+    if (push) {
+      this.pos.x += push.px;
+      this.pos.z += push.pz;
+      if (Math.abs(this.speed) > 2.5) {
+        hit = true;
+        this.shake = Math.min(1, this.shake + 0.45);
+      }
+      this.speed *= 0.3;
+    }
+    const b = city.bounds;
+    const margin = 6;
+    if (this.pos.x < b.minX + margin || this.pos.x > b.maxX - margin || this.pos.z < b.minZ + margin || this.pos.z > b.maxZ - margin) {
+      this.pos.x = Math.max(b.minX + margin, Math.min(b.maxX - margin, this.pos.x));
+      this.pos.z = Math.max(b.minZ + margin, Math.min(b.maxZ - margin, this.pos.z));
+      this.speed *= 0.5;
+    }
+
+    // shake decay
+    this.shake = Math.max(0, this.shake - dt * 2.2);
+    this.bobPhase += Math.abs(this.speed) * dt * 2.6;
+    this.group.position.copy(this.pos);
+    this.group.rotation.y = this.yaw;
+    return hit;
+  }
+
+  /** Smoothly looks over the shoulder while E is held. */
+  setLookBack(held: boolean, dt: number): void {
+    const target = held ? 1 : 0;
+    this.lookBack += (target - this.lookBack) * Math.min(1, dt * 6.5);
+  }
+
+  get lookingBack(): number {
+    return this.lookBack;
+  }
+
+  cameraPose(): CamPose {
+    const fx = -Math.sin(this.yaw);
+    const fz = -Math.cos(this.yaw);
+    const speedFrac = Math.abs(this.speed) / PLAYER.maxSpeed;
+    const bob = Math.sin(this.bobPhase) * 0.02 * speedFrac;
+    // during look-back the eye drifts back a little so the passenger's face is framed
+    const fwdOff = 0.12 - this.lookBack * 0.3;
+    const pos = new THREE.Vector3(
+      this.pos.x + fx * fwdOff,
+      (this.camHeightOverride ?? PLAYER.camHeight) + bob - this.lookBack * 0.06,
+      this.pos.z + fz * fwdOff,
+    );
+    const yaw = this.yaw + this.lookBack * Math.PI;
+    const pitch = (this.camPitchOverride ?? (-0.03 + this.lookBack * 0.13)) + (Math.random() - 0.5) * this.shake * 0.03;
+    const roll = this.lean + (Math.random() - 0.5) * this.shake * 0.05;
+    return { pos, yaw, pitch, roll };
+  }
+
+  placeMirrorCam(pose: CamPose, baseYaw: number): void {
+    this.mirrorCam.position.copy(pose.pos);
+    // the mirror always shows what is behind the bike, regardless of head direction
+    this.mirrorCam.rotation.set(pose.pitch * 0.5 - 0.06, baseYaw + Math.PI, 0);
+    this.mirrorCam.updateMatrixWorld();
+  }
+}

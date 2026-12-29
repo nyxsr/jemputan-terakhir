@@ -1,0 +1,25 @@
+{
+  "name": "jemputan-terakhir",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Horror ojol night-shift game set in Bandung. First playable: Night 1.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "fetch-osm": "node scripts/fetch-osm.mjs",
+    "screenshot": "node scripts/screenshot.mjs"
+  },
+  "dependencies": {
+    "three": "^0.180.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/three": "^0.180.0",
+    "typescript": "^5.9.2",
+    "vite": "^7.1.0",
+    "vitest": "^3.2.4"
+  }
+}

@@ -1,0 +1,230 @@
+import { PRESET_REPLIES } from '../game/chatScripts';
+import type { OrderPlan } from '../game/orders';
+import type { OrderDef } from '../types';
+import { MiniMap } from '../world/minimap';
+
+const rupiah = (n: number): string => `Rp ${Math.round(n).toLocaleString('id-ID')}`;
+
+interface PopupHandlers {
+  onAccept: () => void;
+  onReject: () => void;
+}
+
+interface AcceptedHandlers {
+  onCancel: () => void;
+}
+
+export class PhoneUI {
+  private readonly body: HTMLElement;
+  private readonly chatList: HTMLElement;
+  private readonly replyGrid: HTMLElement;
+  private readonly mapCanvas: HTMLCanvasElement;
+  private miniMap: MiniMap | null = null;
+  private popupEl: HTMLElement | null = null;
+  private typingEl: HTMLElement | null = null;
+  private replyHandler: ((id: string) => void) | null = null;
+  private onReplyOffered: ((offered: boolean) => void) | null = null;
+
+  constructor(private readonly root: HTMLElement) {
+    root.innerHTML = `
+      <div class="phone-head"><span class="logo">Ojol<b>Ku</b></span><span class="time" id="phoneTime"></span></div>
+      <div class="phone-tabs">
+        <button data-tab="order" class="active">PESANAN</button>
+        <button data-tab="chat">CHAT</button>
+        <button data-tab="map">PETA</button>
+      </div>
+      <div class="phone-body" id="phoneBody"></div>`;
+    this.body = document.getElementById('phoneBody')!;
+    this.body.innerHTML = `
+      <div id="tab-order"></div>
+      <div id="tab-chat" class="hidden">
+        <div class="chat-list" id="chatList"></div>
+        <div class="reply-grid" id="replyGrid"></div>
+      </div>
+      <div id="tab-map" class="hidden">
+        <canvas id="miniMap" width="296" height="230"></canvas>
+        <div class="map-meta"><span id="mapStreet">—</span><span id="mapEta"></span></div>
+      </div>`;
+    this.chatList = document.getElementById('chatList')!;
+    this.replyGrid = document.getElementById('replyGrid')!;
+    this.mapCanvas = document.getElementById('miniMap') as HTMLCanvasElement;
+
+    root.querySelectorAll('.phone-tabs button').forEach((b) => {
+      b.addEventListener('click', () => this.openTab((b as HTMLElement).dataset.tab as 'order' | 'chat' | 'map'));
+    });
+    this.renderReplies();
+  }
+
+  attachMap(miniMap: MiniMap): void {
+    this.miniMap = miniMap;
+  }
+
+  get mapCanvasEl(): HTMLCanvasElement {
+    return this.mapCanvas;
+  }
+
+  private openTab(tab: 'order' | 'chat' | 'map'): void {
+    void tab;
+    this.root.querySelectorAll('.phone-tabs button').forEach((b) => {
+      b.classList.toggle('active', (b as HTMLElement).dataset.tab === tab);
+    });
+    for (const t of ['order', 'chat', 'map'] as const) {
+      document.getElementById(`tab-${t}`)!.classList.toggle('hidden', t !== tab);
+    }
+  }
+
+  open(): void { this.root.classList.remove('hidden'); }
+  close(): void { this.root.classList.add('hidden'); }
+  get isOpen(): boolean { return !this.root.classList.contains('hidden'); }
+  toggle(): void { this.isOpen ? this.close() : this.open(); }
+  focusTab(tab: 'order' | 'chat' | 'map'): void { this.open(); this.openTab(tab); }
+  setTime(t: string): void {
+    const el = document.getElementById('phoneTime');
+    if (el) el.textContent = t;
+  }
+
+  // ---- Orders ----
+  showPopup(plan: OrderPlan, distKm: number, h: PopupHandlers): void {
+    const d = plan.def;
+    const el = document.createElement('div');
+    el.className = 'order-card';
+    el.innerHTML = `
+      <div class="row"><span class="cust">${d.customer}</span><span class="fare">${rupiah(d.fare)}</span></div>
+      <div class="meta">jemput ±${distKm.toFixed(1)} km • dari posisimu</div>
+      <div class="note">"${plan.def.kind === 'anom' && d.arch === 'goldfare' ? 'bayar dobel bang. jangan tanya.' : 'bang, jemput aku ya. jam segini susah cari ojek.'}"</div>
+      <div class="btn-row">
+        <button class="btn primary" id="pcAccept">TERIMA</button>
+        <button class="btn danger" id="pcReject">TOLAK</button>
+      </div>
+      <div class="countdown"><i id="pcCount"></i></div>`;
+    const tab = document.getElementById('tab-order')!;
+    tab.innerHTML = '';
+    tab.appendChild(el);
+    this.popupEl = el;
+    el.querySelector('#pcAccept')!.addEventListener('click', () => h.onAccept());
+    el.querySelector('#pcReject')!.addEventListener('click', () => h.onReject());
+    this.focusTab('order');
+  }
+
+  updatePopupCountdown(frac: number): void {
+    const bar = this.popupEl?.querySelector('#pcCount') as HTMLElement | null;
+    if (bar) bar.style.width = `${Math.max(0, frac * 100)}%`;
+  }
+
+  clearPopup(): void {
+    this.popupEl = null;
+    document.getElementById('tab-order')!.innerHTML = '';
+  }
+
+  showAccepted(d: OrderDef, h: AcceptedHandlers): void {
+    const el = document.createElement('div');
+    el.className = 'order-card';
+    el.innerHTML = `
+      <div class="row"><span class="cust">${d.customer}</span><span class="fare">${rupiah(d.fare)}</span></div>
+      <div class="meta">menuju titik jemput: ${d.pickupLabel}</div>
+      <div class="btn-row"><button class="btn danger" id="pcCancel">BATALKAN (−Rp 1.000)</button></div>`;
+    document.getElementById('tab-order')!.innerHTML = '';
+    document.getElementById('tab-order')!.appendChild(el);
+    el.querySelector('#pcCancel')!.addEventListener('click', () => h.onCancel());
+    this.focusTab('order');
+  }
+
+  revealDestination(d: OrderDef): void {
+    const el = document.createElement('div');
+    el.className = 'order-card';
+    const weird = d.kind === 'anom';
+    el.innerHTML = `
+      <div class="row"><span class="cust">${d.customer}</span><span class="fare">${rupiah(d.fare)}</span></div>
+      <div class="meta">penumpang sudah naik</div>
+      <div class="dest-reveal ${weird ? 'weird' : ''}">Tujuan: ${d.destLabel}</div>
+      <div class="meta" id="pcEta"></div>`;
+    document.getElementById('tab-order')!.innerHTML = '';
+    document.getElementById('tab-order')!.appendChild(el);
+    this.focusTab('order');
+  }
+
+  clearOrders(): void {
+    this.clearPopup();
+  }
+
+  setEtaLabel(text: string): void {
+    const el = document.getElementById('pcEta');
+    if (el) el.textContent = text;
+    const mapEta = document.getElementById('mapEta');
+    if (mapEta) mapEta.textContent = text;
+  }
+
+  setMapStreet(street: string): void {
+    const el = document.getElementById('mapStreet');
+    if (el) el.textContent = street || '—';
+  }
+
+  drawMap(player: { x: number; z: number; yaw: number }, t: number): void {
+    this.miniMap?.draw(player, t);
+  }
+
+  // ---- Chat ----
+  clearChat(): void {
+    this.chatList.innerHTML = '';
+    this.renderReplies();
+  }
+
+  private renderReplies(): void {
+    this.replyGrid.innerHTML = '';
+    for (const r of PRESET_REPLIES) {
+      const b = document.createElement('button');
+      b.className = 'btn';
+      b.textContent = r.label;
+      b.disabled = true;
+      b.addEventListener('click', () => this.replyHandler?.(r.id));
+      this.replyGrid.appendChild(b);
+    }
+  }
+
+  onReply(handler: ((id: string) => void) | null, onOffered?: (offered: boolean) => void): void {
+    this.replyHandler = handler;
+    if (onOffered) this.onReplyOffered = onOffered;
+  }
+
+  offerReplies(): void {
+    this.replyGrid.querySelectorAll('button').forEach((b) => ((b as HTMLButtonElement).disabled = false));
+    this.onReplyOffered?.(true);
+  }
+
+  consumeReplies(): void {
+    this.replyGrid.querySelectorAll('button').forEach((b) => ((b as HTMLButtonElement).disabled = true));
+  }
+
+  addMsg(from: 'cust' | 'you', text: string): void {
+    this.removeTyping();
+    const el = document.createElement('div');
+    el.className = `msg ${from}`;
+    el.innerHTML = `<span class="who">${from === 'cust' ? 'PENUMPANG' : 'KAMU'}</span>${text}`;
+    this.chatList.appendChild(el);
+    this.chatList.scrollTop = this.chatList.scrollHeight;
+  }
+
+  addSys(text: string): void {
+    this.removeTyping();
+    const el = document.createElement('div');
+    el.className = 'chat-system';
+    el.textContent = text;
+    this.chatList.appendChild(el);
+    this.chatList.scrollTop = this.chatList.scrollHeight;
+  }
+
+  showTyping(): void {
+    this.removeTyping();
+    const el = document.createElement('div');
+    el.className = 'typing';
+    el.innerHTML = 'penumpang mengetik <i>.</i><i>.</i><i>.</i>';
+    this.chatList.appendChild(el);
+    this.typingEl = el;
+    this.chatList.scrollTop = this.chatList.scrollHeight;
+  }
+
+  removeTyping(): void {
+    this.typingEl?.remove();
+    this.typingEl = null;
+  }
+}

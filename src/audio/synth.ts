@@ -1,0 +1,185 @@
+/**
+ * All game audio is synthesized with WebAudio — no audio files.
+ * Everything is built lazily on the first user gesture (autoplay policy).
+ */
+export class AudioSynth {
+  private ctx: AudioContext | null = null;
+  private master: GainNode | null = null;
+  private engineOsc: OscillatorNode | null = null;
+  private engineFilter: BiquadFilterNode | null = null;
+  private engineGain: GainNode | null = null;
+  private droneGain: GainNode | null = null;
+  private noiseBuffer: AudioBuffer | null = null;
+
+  get ready(): boolean {
+    return this.ctx !== null;
+  }
+
+  unlock(): void {
+    if (this.ctx) {
+      void this.ctx.resume();
+      return;
+    }
+    const ctx = new AudioContext();
+    this.ctx = ctx;
+    this.master = ctx.createGain();
+    this.master.gain.value = 0.85;
+    this.master.connect(ctx.destination);
+
+    // 2s white noise buffer, reused everywhere
+    const buf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    this.noiseBuffer = buf;
+
+    // engine: sawtooth through lowpass
+    const osc = ctx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.value = 45;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 320;
+    filter.Q.value = 0.8;
+    const gain = ctx.createGain();
+    gain.gain.value = 0;
+    osc.connect(filter).connect(gain).connect(this.master);
+    osc.start();
+    this.engineOsc = osc;
+    this.engineFilter = filter;
+    this.engineGain = gain;
+
+    // drone (anomaly tension): two detuned sines
+    const dg = ctx.createGain();
+    dg.gain.value = 0;
+    dg.connect(this.master);
+    for (const f of [54, 55.7]) {
+      const o = ctx.createOscillator();
+      o.type = 'sine';
+      o.frequency.value = f;
+      o.connect(dg);
+      o.start();
+    }
+    this.droneGain = dg;
+
+    // night wind: looping noise through a slow-breathing bandpass
+    const wind = ctx.createBufferSource();
+    wind.buffer = buf;
+    wind.loop = true;
+    const wf = ctx.createBiquadFilter();
+    wf.type = 'bandpass';
+    wf.frequency.value = 320;
+    wf.Q.value = 0.6;
+    const wg = ctx.createGain();
+    wg.gain.value = 0;
+    wind.connect(wf).connect(wg).connect(this.master);
+    wind.start();
+    const lfo = ctx.createOscillator();
+    lfo.frequency.value = 0.07;
+    const lfoGain = ctx.createGain();
+    lfoGain.gain.value = 0.012;
+    lfo.connect(lfoGain).connect(wg.gain);
+    lfo.start();
+    wg.gain.value = 0.02;
+  }
+
+  engineSet(speed: number, throttle: number): void {
+    if (!this.ctx || !this.engineOsc || !this.engineFilter || !this.engineGain) return;
+    const t = this.ctx.currentTime;
+    const s = Math.abs(speed);
+    this.engineOsc.frequency.setTargetAtTime(42 + s * 13 + (throttle > 0 ? 6 : 0), t, 0.08);
+    this.engineFilter.frequency.setTargetAtTime(280 + s * 85, t, 0.1);
+    this.engineGain.gain.setTargetAtTime(0.035 + Math.min(0.12, throttle * 0.05) + (s / 13.5) * 0.06, t, 0.1);
+  }
+
+  private blip(freq: number, dur: number, type: OscillatorType, gain: number, when = 0, slideTo?: number): void {
+    if (!this.ctx || !this.master) return;
+    const t = this.ctx.currentTime + when;
+    const o = this.ctx.createOscillator();
+    o.type = type;
+    o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t + dur);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(gain, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(this.master);
+    o.start(t);
+    o.stop(t + dur + 0.05);
+  }
+
+  notif(): void {
+    this.blip(880, 0.1, 'sine', 0.09);
+    this.blip(660, 0.16, 'sine', 0.09, 0.11);
+  }
+
+  chatBlip(): void {
+    this.blip(1250, 0.05, 'square', 0.03);
+  }
+
+  typingTick(): void {
+    this.blip(690, 0.03, 'square', 0.016);
+  }
+
+  chime(): void {
+    this.blip(523, 0.22, 'sine', 0.07);
+    this.blip(784, 0.3, 'sine', 0.07, 0.12);
+  }
+
+  thud(): void {
+    if (!this.ctx || !this.master || !this.noiseBuffer) return;
+    const t = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'lowpass';
+    f.frequency.value = 180;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.5, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+    src.connect(f).connect(g).connect(this.master);
+    src.start(t, Math.random());
+    src.stop(t + 0.3);
+  }
+
+  droneSet(level: number): void {
+    if (!this.ctx || !this.droneGain) return;
+    this.droneGain.gain.setTargetAtTime(Math.max(0, Math.min(1, level)) * 0.14, this.ctx.currentTime, 0.4);
+  }
+
+  scare(): void {
+    if (!this.ctx || !this.master || !this.noiseBuffer) return;
+    const t = this.ctx.currentTime;
+    // noise burst
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const nf = this.ctx.createBiquadFilter();
+    nf.type = 'highpass';
+    nf.frequency.value = 500;
+    const ng = this.ctx.createGain();
+    ng.gain.setValueAtTime(0.9, t);
+    ng.gain.exponentialRampToValueAtTime(0.001, t + 0.7);
+    src.connect(nf).connect(ng).connect(this.master);
+    src.start(t, Math.random());
+    src.stop(t + 0.8);
+    // shriek cluster: detuned saws sweeping down
+    for (const f of [310, 262, 388]) {
+      const o = this.ctx.createOscillator();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(f * (1 + Math.random() * 0.06), t);
+      o.frequency.exponentialRampToValueAtTime(72, t + 0.85);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0, t);
+      g.gain.linearRampToValueAtTime(0.28, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.95);
+      o.connect(g).connect(this.master);
+      o.start(t);
+      o.stop(t + 1.0);
+    }
+  }
+
+  distantScream(): void {
+    if (!this.ctx || !this.master) return;
+    const f0 = 600 + Math.random() * 300;
+    this.blip(f0, 1.4, 'sawtooth', 0.028, 0, f0 * 0.4);
+  }
+}

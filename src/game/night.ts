@@ -1,0 +1,598 @@
+import * as THREE from 'three';
+import type { AudioSynth } from '../audio/synth';
+import { ECO, NIGHT, PLAYER } from '../constants';
+import { tellReveal } from './chatScripts';
+import { PRESET_REPLIES, type ChatStep } from './chatScripts';
+import type { Ambient } from './ambient';
+import { Wallet } from './economy';
+import { generateNight, quotaMet, type OrderPlan } from './orders';
+import { PassengerRig } from './passenger';
+import { randInt, mulberry32, type Rng } from '../rng';
+import type { Bike } from '../player/bike';
+import type { Hud } from '../ui/hud';
+import type { PhoneUI } from '../ui/phone';
+import { playJumpscare } from '../ui/jumpscare';
+import type { City } from '../world/city';
+import type { RoadGraph } from '../world/graph';
+import type { ArchId, OrderKind } from '../types';
+import type { Vec2 } from '../types';
+
+type Phase = 'popup' | 'toPickup' | 'boarding' | 'delivery' | 'dismounting' | 'resolved' | 'scared' | 'done';
+
+export interface NightResult {
+  ok: boolean;
+  dead: boolean;
+  money: number;
+  score: number;
+  rating: number;
+  delivered: number;
+  rejectedAnoms: number;
+  quota: number;
+}
+
+export interface NightDeps {
+  scene: THREE.Scene;
+  city: City;
+  graph: RoadGraph;
+  bike: Bike;
+  hud: Hud;
+  phone: PhoneUI;
+  audio: AudioSynth;
+  ambient: Ambient;
+  spawn: Vec2;
+  /** dev: force a specific anomaly archetype into the night deck */
+  forceArch?: ArchId | null;
+}
+
+const CLOCK_RATE = 19; // game-minutes per real second
+
+export class NightController {
+  readonly wallet = new Wallet();
+  finished = false;
+  result: NightResult | null = null;
+
+  get debugPhase(): Phase {
+    return this.phase;
+  }
+
+  get debugState(): string {
+    return `idx=${this.idx} plans=${this.plans.length} phaseT=${this.phaseT.toFixed(2)} popupT=${this.popupT.toFixed(2)} clock=${this.clockMin.toFixed(1)} frames=${this.frames} dtSum=${this.dtSum.toFixed(2)}`;
+  }
+
+  /** dev helpers for headless screenshots */
+  debugAccept(): void {
+    this.acceptOrder();
+  }
+
+  get debugOrder(): { pickup: Vec2; dest: Vec2; kind: OrderKind } | null {
+    const p = this.current();
+    return p ? { pickup: p.def.pickup, dest: p.def.dest, kind: p.def.kind } : null;
+  }
+
+  debugReject(): void {
+    this.rejectOrder();
+  }
+
+  private dtSum = 0;
+  private frames = 0;
+
+  /** dev instrumentation */
+  noteFrame(dt: number): void {
+    this.dtSum += dt;
+    this.frames += 1;
+  }
+
+  private plans: OrderPlan[] = [];
+  private idx = -1;
+  private phase: Phase = 'done';
+  private phaseT = 0;
+  private popupT = 0;
+  private deadlineLeft = 0;
+  private deadlineActive = false;
+  private lateFlagged = false;
+  private annoyedFlag = false;
+  private stare = 0;
+  private escalate = 0;
+  private rig: PassengerRig | null = null;
+  private boardingT = 0;
+  private boardingFrom: Vec2 = { x: 0, z: 0 };
+  private delivered = 0;
+  private rejectedAnoms = 0;
+  private clockMin: number = NIGHT.clockStartMin;
+  private chatQueue: ChatStep[] = [];
+  private chatTimer = 0;
+  private chatTick = 0;
+  private repliesPending = false;
+  private notice: { text: string; t: number } | null = null;
+  private hintTimer = 0;
+  private hintKey = '';
+  private rng: Rng = mulberry32(Date.now() & 0x7fffffff);
+  private streetTimer = 0;
+  private streetName = '';
+
+  private readonly beacon: THREE.Group;
+  private readonly beaconRing: THREE.Mesh;
+  private readonly beaconColumn: THREE.Mesh;
+
+  constructor(private readonly d: NightDeps) {
+    this.beacon = new THREE.Group();
+    const colGeo = new THREE.CylinderGeometry(1.3, 1.3, 46, 12, 1, true);
+    this.beaconColumn = new THREE.Mesh(colGeo, new THREE.MeshBasicMaterial({
+      color: 0x37d67a, transparent: true, opacity: 0.1,
+      blending: THREE.AdditiveBlending, depthTest: false, side: THREE.DoubleSide, fog: false,
+    }));
+    this.beaconColumn.position.y = 23;
+    this.beaconColumn.renderOrder = 900;
+    this.beaconRing = new THREE.Mesh(
+      new THREE.RingGeometry(2.1, 3.1, 32),
+      new THREE.MeshBasicMaterial({ color: 0x37d67a, transparent: true, opacity: 0.5, side: THREE.DoubleSide }),
+    );
+    this.beaconRing.rotation.x = -Math.PI / 2;
+    this.beaconRing.position.y = 0.12;
+    this.beacon.add(this.beaconColumn, this.beaconRing);
+    this.beacon.visible = false;
+    d.scene.add(this.beacon);
+
+    this.d.phone.onReply((id) => this.handleReply(id));
+  }
+
+  // ---------- lifecycle ----------
+  begin(): void {
+    this.rng = mulberry32((Date.now() ^ Math.floor(Math.random() * 1e9)) & 0x7fffffff);
+    Object.assign(this.wallet, { money: 0, score: 0, rating: NIGHT.ratingStart, lives: NIGHT.lives });
+    this.plans = generateNight(this.rng, this.d.graph, this.d.spawn, this.d.forceArch);
+    this.idx = -1;
+    this.delivered = 0;
+    this.rejectedAnoms = 0;
+    this.clockMin = NIGHT.clockStartMin;
+    this.finished = false;
+    this.result = null;
+    this.cleanupPassenger();
+    this.hideBeacon();
+    this.d.ambient.reset();
+    this.toResolved(0.8);
+  }
+
+  private current(): OrderPlan | null {
+    return this.idx >= 0 && this.idx < this.plans.length ? this.plans[this.idx] : null;
+  }
+
+  private toResolved(delay: number = NIGHT.betweenOrdersSec): void {
+    this.phase = 'resolved';
+    this.phaseT = delay;
+    this.deadlineActive = false;
+    this.hideBeacon();
+  }
+
+  private nextOrder(): void {
+    this.idx += 1;
+    const plan = this.current();
+    if (!plan) {
+      this.finishNight();
+      return;
+    }
+    this.phase = 'popup';
+    this.popupT = NIGHT.popupCountdownSec;
+    const distKm = Math.hypot(plan.def.pickup.x - this.d.bike.pos.x, plan.def.pickup.z - this.d.bike.pos.z) / 1000;
+    this.d.phone.clearOrders();
+    this.d.phone.showPopup(plan, distKm, {
+      onAccept: () => this.acceptOrder(),
+      onReject: () => this.rejectOrder(),
+    });
+    this.d.audio.notif();
+  }
+
+  private finishNight(): void {
+    this.phase = 'done';
+    const ok = quotaMet(this.wallet.money) && this.wallet.lives > 0;
+    this.result = {
+      ok,
+      dead: this.wallet.lives <= 0,
+      money: Math.round(this.wallet.money),
+      score: this.wallet.score,
+      rating: this.wallet.rating,
+      delivered: this.delivered,
+      rejectedAnoms: this.rejectedAnoms,
+      quota: NIGHT.quota,
+    };
+    this.finished = true;
+  }
+
+  // ---------- order actions ----------
+  private acceptOrder(): void {
+    const plan = this.current();
+    if (!plan || this.phase !== 'popup') return;
+    this.phase = 'toPickup';
+    this.deadlineLeft = plan.def.etaSec;
+    this.deadlineActive = true;
+    this.lateFlagged = false;
+    this.d.phone.clearChat();
+    this.d.phone.showAccepted(plan.def, { onCancel: () => this.cancelOrder() });
+    this.setBeacon(plan.def.pickup);
+    this.queueSteps(plan.script.onAccept);
+    this.d.audio.notif();
+  }
+
+  private rejectOrder(): void {
+    const plan = this.current();
+    if (!plan || this.phase !== 'popup') return;
+    const anom = plan.def.kind === 'anom';
+    if (anom) {
+      this.wallet.rejectAnomaly();
+      this.rejectedAnoms += 1;
+      this.showNotice(tellReveal(plan.def.tell ?? ''));
+    } else {
+      this.wallet.rejectNormal();
+      this.showNotice(`Penumpang mara. −Rp ${ECO.rejectNormalPenalty.toLocaleString('id-ID')} • rating turun.`);
+    }
+    this.d.phone.clearOrders();
+    this.toResolved();
+  }
+
+  private cancelOrder(): void {
+    const plan = this.current();
+    if (!plan || this.phase !== 'toPickup') return;
+    const anom = plan.def.kind === 'anom';
+    this.wallet.cancel(anom);
+    if (anom) {
+      this.rejectedAnoms += 1;
+      this.showNotice(tellReveal(plan.def.tell ?? ''));
+    } else {
+      this.showNotice('Order dibatalkan. −Rp 1.000');
+    }
+    this.d.audio.droneSet(0);
+    this.toResolved();
+  }
+
+  private forceDrop(): void {
+    const plan = this.current();
+    if (!plan || (this.phase !== 'delivery' && this.phase !== 'boarding')) return;
+    const anom = plan.def.kind === 'anom';
+    this.wallet.forceDrop(anom);
+    if (anom) {
+      this.rejectedAnoms += 1;
+      this.showNotice(`${tellReveal(plan.def.tell ?? '')} (dia turun. tidak melihat kamu.)`);
+    } else {
+      this.showNotice('Kamu menurunkan penumpang di tepi jalan. Rating anjlok.');
+    }
+    this.d.audio.droneSet(0);
+    this.cleanupPassenger();
+    this.d.phone.setEtaLabel('');
+    this.toResolved();
+  }
+
+  private deliver(): void {
+    const plan = this.current();
+    if (!plan) return;
+    const anom = plan.def.kind === 'anom';
+    this.phase = 'dismounting';
+    this.phaseT = 1.1;
+    if (!anom) {
+      const tip = this.rng() < ECO.tipChance ? randInt(this.rng, 1000, ECO.tipMax) : 0;
+      this.wallet.deliverNormal(plan.def.fare, tip);
+      this.delivered += 1;
+      this.d.audio.chime();
+      this.showNotice(`Tiba. +Rp ${(plan.def.fare + tip).toLocaleString('id-ID')}${tip > 0 ? ` (termasuk tip Rp ${tip.toLocaleString('id-ID')})` : ''}`);
+    }
+  }
+
+  private async scareSequence(): Promise<void> {
+    this.phase = 'scared';
+    this.d.phone.close();
+    await playJumpscare(this.d.audio);
+    this.wallet.scare();
+    this.cleanupPassenger();
+    this.d.audio.droneSet(0);
+    this.showNotice('Tanganmu gemetar. Uang tidak dibayar oleh hal seperti itu.');
+    if (this.wallet.lives <= 0) {
+      this.finishNight();
+    } else {
+      this.toResolved(4);
+    }
+  }
+
+  // ---------- passenger helpers ----------
+  private seatWorld(): Vec2 {
+    const yaw = this.d.bike.yaw;
+    return {
+      x: this.d.bike.pos.x + Math.sin(yaw) * 0.75,
+      z: this.d.bike.pos.z + Math.cos(yaw) * 0.75,
+    };
+  }
+
+  private startBoarding(): void {
+    const plan = this.current();
+    if (!plan) return;
+    const look = plan.def.arch === 'faceless' ? 'faceless' : 'normal';
+    this.rig = new PassengerRig(look, this.rng);
+    this.rig.group.position.set(plan.def.pickup.x, 0, plan.def.pickup.z);
+    this.rig.group.visible = true;
+    this.d.scene.add(this.rig.group);
+    this.boardingFrom = { x: plan.def.pickup.x, z: plan.def.pickup.z };
+    this.boardingT = 0;
+    this.phase = 'boarding';
+    this.stare = 0;
+    this.escalate = 0;
+  }
+
+  private cleanupPassenger(): void {
+    if (!this.rig) return;
+    this.rig.group.traverse((o) => {
+      if (o instanceof THREE.Mesh) {
+        o.geometry.dispose();
+        const m = o.material;
+        if (Array.isArray(m)) m.forEach((x) => x.dispose());
+        else m.dispose();
+      }
+    });
+    this.d.scene.remove(this.rig.group);
+    this.rig = null;
+    this.stare = 0;
+    this.escalate = 0;
+  }
+
+  // ---------- chat ----------
+  private queueSteps(steps: ChatStep[]): void {
+    this.chatQueue.push(...steps);
+  }
+
+  private handleReply(id: string): void {
+    const plan = this.current();
+    if (!plan) return;
+    const label = PRESET_REPLIES.find((r) => r.id === id)?.label ?? '';
+    this.d.phone.addMsg('you', label);
+    this.d.phone.consumeReplies();
+    this.queueSteps(plan.script.replies[id] ?? []);
+  }
+
+  private stepChat(dt: number): void {
+    if (this.chatQueue.length === 0) {
+      if (this.repliesPending) {
+        this.repliesPending = false;
+        this.d.phone.offerReplies();
+      }
+      return;
+    }
+    if (this.chatTimer > 0) {
+      this.chatTimer -= dt;
+      const s = this.chatQueue[0];
+      if (s.type === 'typing') {
+        this.chatTick -= dt;
+        if (this.chatTick <= 0) {
+          this.chatTick = 0.3;
+          this.d.audio.typingTick();
+        }
+      }
+      return;
+    }
+    const s = this.chatQueue.shift()!;
+    if (s.type === 'msg') {
+      this.d.phone.addMsg('cust', s.text);
+      this.d.audio.chatBlip();
+      this.chatTimer = 0.6 + s.text.length * 0.022;
+    } else if (s.type === 'sys') {
+      this.d.phone.addSys(s.text);
+      this.chatTimer = 1.4;
+    } else if (s.type === 'typing') {
+      this.d.phone.showTyping();
+      this.chatTimer = s.dur;
+      this.chatTick = 0.3;
+    } else {
+      this.chatTimer = s.dur;
+    }
+  }
+
+  // ---------- world helpers ----------
+  private setBeacon(p: Vec2): void {
+    this.beacon.position.set(p.x, 0, p.z);
+    this.beacon.visible = true;
+  }
+
+  private hideBeacon(): void {
+    this.beacon.visible = false;
+  }
+
+  private showNotice(text: string): void {
+    this.notice = { text, t: 4.5 };
+  }
+
+  private promptFor(): string | null {
+    if (this.notice) return this.notice.text;
+    const plan = this.current();
+    if (!plan) return null;
+    const distPickup = Math.hypot(plan.def.pickup.x - this.d.bike.pos.x, plan.def.pickup.z - this.d.bike.pos.z);
+    if (this.phase === 'toPickup' && distPickup < 45) return 'Berhenti di bulatan hijau untuk menjemput';
+    if (this.phase === 'delivery') {
+      if (this.hintTimer > 0 && this.hintKey === 'look') return 'Tahan <kbd>E</kbd> — lihat ke belakang • <kbd>Tab</kbd> ponsel';
+      if (this.hintTimer > 0 && this.hintKey === 'drop') return 'Tahan <kbd>F</kbd> — turunkan paksa (ada penalti)';
+    }
+    return null;
+  }
+
+  // ---------- main update ----------
+  update(dt: number, lookBackHeld: boolean, fHold: number): void {
+    if (this.finished) return;
+    this.clockMin += dt * CLOCK_RATE;
+    const bike = this.d.bike;
+    const plan = this.current();
+
+    if (this.notice) {
+      this.notice.t -= dt;
+      if (this.notice.t <= 0) this.notice = null;
+    }
+    if (this.hintTimer > 0) this.hintTimer -= dt;
+
+    switch (this.phase) {
+      case 'popup': {
+        this.popupT -= dt;
+        this.d.phone.updatePopupCountdown(this.popupT / NIGHT.popupCountdownSec);
+        if (this.popupT <= 0) {
+          this.d.phone.clearOrders();
+          this.toResolved();
+        }
+        break;
+      }
+      case 'toPickup': {
+        this.stepChat(dt);
+        this.tickDeadline(dt);
+        if (plan) {
+          const dist = Math.hypot(plan.def.pickup.x - bike.pos.x, plan.def.pickup.z - bike.pos.z);
+          if (dist < PLAYER.pickupRadius && Math.abs(bike.speed) < PLAYER.stopSpeed) {
+            this.startBoarding();
+          }
+        }
+        break;
+      }
+      case 'boarding': {
+        this.stepChat(dt);
+        if (this.rig) {
+          this.boardingT = Math.min(1, this.boardingT + dt / 1.5);
+          const seat = this.seatWorld();
+          const t = this.boardingT;
+          this.rig.group.position.set(
+            this.boardingFrom.x + (seat.x - this.boardingFrom.x) * t,
+            0,
+            this.boardingFrom.z + (seat.z - this.boardingFrom.z) * t,
+          );
+          this.rig.group.rotation.y = bike.yaw;
+          if (t >= 1) {
+            const p2 = this.current();
+            if (p2) {
+              this.phase = 'delivery';
+              this.d.phone.revealDestination(p2.def);
+              this.setBeacon(p2.def.dest);
+              this.queueSteps(p2.script.onSeated);
+              this.repliesPending = true;
+              this.hintTimer = 6;
+              this.hintKey = 'look';
+              this.stare = 0;
+            }
+          }
+        }
+        break;
+      }
+      case 'delivery': {
+        this.stepChat(dt);
+        this.tickDeadline(dt);
+        if (this.hintTimer <= 0 && this.hintKey === 'look') {
+          this.hintTimer = 6;
+          this.hintKey = 'drop';
+        }
+        if (plan && this.rig) {
+          // seat follows the bike
+          const seat = this.seatWorld();
+          this.rig.group.position.set(seat.x, 0, seat.z);
+          this.rig.group.rotation.y = bike.yaw;
+
+          // staring pressure
+          const anom = plan.def.kind === 'anom';
+          const patience = anom ? NIGHT.starePatienceAnomSec : NIGHT.starePatienceNormalSec;
+          if (lookBackHeld) this.stare += dt;
+          else this.stare = Math.max(0, this.stare - dt * 2.5);
+          if (this.stare > patience) {
+            this.stare = 0;
+            if (anom) {
+              this.escalate = Math.min(1, this.escalate + 0.4);
+              this.d.audio.droneSet(0.18 + this.escalate * 0.55);
+              this.showNotice('Dia tahu kamu melihat.');
+            } else if (!this.annoyedFlag) {
+              this.annoyedFlag = true;
+              this.wallet.rating -= 0.1;
+              this.d.phone.addSys('penumpang merasa ditempel matamu. rating −');
+            }
+          }
+          if (anom && this.escalate > 0) {
+            this.escalate = Math.min(1, this.escalate + dt * 0.02); // slow boil
+          }
+          this.rig.update(dt, this.escalate, this.d.scene.position.clone().set(bike.pos.x, PLAYER.camHeight, bike.pos.z), anom);
+
+          // arrival
+          const dist = Math.hypot(plan.def.dest.x - bike.pos.x, plan.def.dest.z - bike.pos.z);
+          if (dist < PLAYER.pickupRadius && Math.abs(bike.speed) < PLAYER.stopSpeed) {
+            this.deadlineActive = false;
+            this.deliver();
+          }
+        }
+        break;
+      }
+      case 'dismounting': {
+        this.phaseT -= dt;
+        if (this.rig) {
+          const yaw = bike.yaw;
+          const seat = this.seatWorld();
+          const t = 1 - Math.max(0, this.phaseT / 1.1);
+          this.rig.group.position.set(
+            seat.x + Math.sin(yaw + Math.PI / 2) * 2.4 * t,
+            0,
+            seat.z + Math.cos(yaw + Math.PI / 2) * 2.4 * t,
+          );
+        }
+        if (this.phaseT <= 0) {
+          const wasAnom = plan ? plan.def.kind === 'anom' : false;
+          this.cleanupPassenger();
+          if (wasAnom) void this.scareSequence();
+          else this.toResolved();
+        }
+        break;
+      }
+      case 'resolved': {
+        this.phaseT -= dt;
+        if (this.phaseT <= 0) this.nextOrder();
+        break;
+      }
+      default:
+        break;
+    }
+
+    // forced drop (hold F) — works once passenger is on
+    if ((this.phase === 'delivery' || this.phase === 'boarding') && fHold > NIGHT.forceDropHoldSec) {
+      this.forceDrop();
+    }
+
+    // ambient silhouette trigger
+    const distSpawn = Math.hypot(bike.pos.x - this.d.spawn.x, bike.pos.z - this.d.spawn.z);
+    this.d.ambient.maybeSpawnSilhouette(bike.pos.x, bike.pos.z, bike.yaw, distSpawn);
+    this.d.ambient.update(dt, bike.pos.x, bike.pos.z);
+
+    // street name (throttled)
+    this.streetTimer -= dt;
+    if (this.streetTimer <= 0) {
+      this.streetTimer = 0.5;
+      this.streetName = this.d.city.roadNameAt(bike.pos.x, bike.pos.z);
+      this.d.phone.setMapStreet(this.streetName);
+    }
+
+    // HUD
+    const snap = this.wallet.snapshot();
+    this.d.hud.update({
+      money: snap.money,
+      quota: NIGHT.quota,
+      score: snap.score,
+      lives: snap.lives,
+      rating: snap.rating,
+      clockMin: this.clockMin,
+      street: this.streetName,
+      speedKmh: Math.abs(bike.speed) * 3.6,
+      deadlineSec: this.deadlineActive ? Math.max(0, this.deadlineLeft) : null,
+    });
+    const hh = Math.floor(this.clockMin / 60) % 24;
+    const mm = Math.floor(this.clockMin % 60);
+    this.d.phone.setTime(`${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`);
+    this.d.hud.prompt(this.promptFor());
+  }
+
+  private tickDeadline(dt: number): void {
+    if (!this.deadlineActive) return;
+    this.deadlineLeft -= dt;
+    if (this.deadlineLeft <= 0 && !this.lateFlagged) {
+      this.lateFlagged = true;
+      this.wallet.latePenalty();
+      this.d.phone.addSys('kamu telat. rating −');
+    }
+  }
+
+  dispose(): void {
+    this.cleanupPassenger();
+    this.hideBeacon();
+  }
+}
