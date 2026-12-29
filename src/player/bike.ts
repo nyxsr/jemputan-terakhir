@@ -20,6 +20,7 @@ export class Bike {
   private readonly mirrorRT: THREE.WebGLRenderTarget;
   private readonly headlight: THREE.SpotLight;
   private readonly phoneScreenMat: THREE.MeshBasicMaterial;
+  private speedoDraw: ((kmh: number) => void) | null = null;
   private phoneLit = 0;
   private phoneLitTarget = 0.5;
   private lean = 0;
@@ -51,6 +52,7 @@ export class Bike {
     const head = buildBikeHead(this.mirrorRT.texture);
     this.group.add(head.group);
     this.phoneScreenMat = head.phoneScreenMat;
+    this.speedoDraw = head.drawSpeedo;
 
     this.mirrorCam = new THREE.PerspectiveCamera(60, aspect, 0.2, 160);
     this.mirrorCam.rotation.order = 'YXZ';
@@ -146,6 +148,7 @@ export class Bike {
     this.bobPhase += Math.abs(this.speed) * dt * 2.6;
     this.phoneLit += (this.phoneLitTarget - this.phoneLit) * Math.min(1, dt * 4);
     this.phoneScreenMat.color.setScalar(0.5 + 0.5 * this.phoneLit + 0.05 * Math.sin(this.bobPhase * 2.2));
+    this.speedoDraw?.(Math.abs(this.speed) * 3.6);
     this.group.position.copy(this.pos);
     this.group.rotation.y = this.yaw;
     return hit;
