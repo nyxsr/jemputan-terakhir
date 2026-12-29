@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { PLAYER } from '../constants';
 import type { Input } from '../input';
+import { buildBikeHead } from './bikeHead';
 import type { City } from '../world/city';
 
 export interface CamPose {
@@ -18,6 +19,9 @@ export class Bike {
   private readonly mirrorCam: THREE.PerspectiveCamera;
   private readonly mirrorRT: THREE.WebGLRenderTarget;
   private readonly headlight: THREE.SpotLight;
+  private readonly phoneScreenMat: THREE.MeshBasicMaterial;
+  private phoneLit = 0;
+  private phoneLitTarget = 0.5;
   private lean = 0;
   private shake = 0;
   private lookBack = 0;
@@ -31,9 +35,9 @@ export class Bike {
     this.pos.set(x, 0, z);
     this.yaw = yaw;
 
-    // headlight
+    // headlight (mounted in the front cowl)
     this.headlight = new THREE.SpotLight(0xf8f3e0, 90, 90, 0.46, 0.55, 1.0);
-    this.headlight.position.set(0, 1.35, -0.4);
+    this.headlight.position.set(0, 0.98, -0.9);
     this.headlight.target.position.set(0, 0.3, -16);
     this.group.add(this.headlight);
     this.group.add(this.headlight.target);
@@ -43,13 +47,11 @@ export class Bike {
     this.mirrorRT.texture.wrapS = THREE.RepeatWrapping;
     this.mirrorRT.texture.repeat.x = -1;
     this.mirrorRT.texture.offset.x = 1;
-    const mirrorMat = new THREE.MeshBasicMaterial({ map: this.mirrorRT.texture });
-    for (const sx of [-0.31, 0.31]) {
-      const quad = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 0.13), mirrorMat);
-      quad.position.set(sx, 1.14, -0.34);
-      quad.rotation.set(-0.18, 0, sx > 0 ? -0.22 : 0.22);
-      this.group.add(quad);
-    }
+    // full head assembly: handlebar, cowl, mirrors, phone holder (left side)
+    const head = buildBikeHead(this.mirrorRT.texture);
+    this.group.add(head.group);
+    this.phoneScreenMat = head.phoneScreenMat;
+
     this.mirrorCam = new THREE.PerspectiveCamera(60, aspect, 0.2, 160);
     this.mirrorCam.rotation.order = 'YXZ';
   }
@@ -64,6 +66,11 @@ export class Bike {
 
   addShake(amount: number): void {
     this.shake = Math.min(1.2, this.shake + amount);
+  }
+
+  /** diegetic phone screen on the left handlebar — bright when the phone UI is open */
+  setPhoneLit(lit: boolean): void {
+    this.phoneLitTarget = lit ? 1 : 0.5;
   }
 
   reset(x: number, z: number, yaw: number): void {
@@ -137,6 +144,8 @@ export class Bike {
     // shake decay
     this.shake = Math.max(0, this.shake - dt * 2.2);
     this.bobPhase += Math.abs(this.speed) * dt * 2.6;
+    this.phoneLit += (this.phoneLitTarget - this.phoneLit) * Math.min(1, dt * 4);
+    this.phoneScreenMat.color.setScalar(0.5 + 0.5 * this.phoneLit + 0.05 * Math.sin(this.bobPhase * 2.2));
     this.group.position.copy(this.pos);
     this.group.rotation.y = this.yaw;
     return hit;

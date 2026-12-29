@@ -195,8 +195,10 @@ async function boot(): Promise<void> {
       night.update(dt, input.isDown('KeyE') || LOOK, fHold);
       if (night.finished && night.result) onNightEnd(night.result);
       audio.engineSet(bike.speed, input.isDown('KeyW') ? 1 : 0);
+      bike.setPhoneLit(phone.isOpen);
     } else {
       audio.engineSet(0, 0);
+      bike.setPhoneLit(false);
     }
 
     city.update(dt, bike.pos.x, bike.pos.z);
