@@ -4,6 +4,7 @@ export interface HudState {
   score: number;
   lives: number;
   rating: number;
+  night: number;
   clockMin: number;
   street: string;
   speedKmh: number;
@@ -43,7 +44,7 @@ export class Hud {
     const clock = document.createElement('div');
     clock.className = 'chip';
     clock.id = 'clockChip';
-    clock.innerHTML = `<div class="lbl">Jam Malam</div><div class="val" id="hudClock"></div>
+    clock.innerHTML = `<div class="lbl" id="hudNight">MALAM 1</div><div class="val" id="hudClock"></div>
       <div class="val bad hidden" id="hudDeadline" style="font-size:12px"></div>`;
     document.body.appendChild(clock);
     this.clockEl = document.getElementById('hudClock')!;
@@ -67,6 +68,7 @@ export class Hud {
     const h = Math.floor(s.clockMin / 60) % 24;
     const m = Math.floor(s.clockMin % 60);
     this.clockEl.textContent = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+    document.getElementById('hudNight')!.textContent = `MALAM ${s.night}`;
     if (s.deadlineSec !== null) {
       this.deadlineEl.classList.remove('hidden');
       this.deadlineEl.textContent = s.deadlineSec > 0

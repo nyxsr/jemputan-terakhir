@@ -35,13 +35,21 @@ export class Screens {
     el.innerHTML = `<div class="panel"><div class="radio-line">${text}</div></div>`;
   }
 
-  showTitle(best: number, onStart: () => void): void {
+  showTitle(nights: { n: number; unlocked: boolean }[], best: number, onPick: (n: number) => void): void {
     const el = this.screen();
     const panel = document.createElement('div');
     panel.className = 'panel';
+    const nightButtons = nights
+      .map(({ n, unlocked }) =>
+        unlocked
+          ? `<button class="btn primary" data-night="${n}" style="min-width:140px">MALAM ${n}</button>`
+          : `<button class="btn" disabled style="min-width:140px">MALAM ${n} 🔒</button>`,
+      )
+      .join('');
     panel.innerHTML = `
       <h1 class="game-title">JEMPUTAN <span>TERAKHIR</span></h1>
       <div class="subtitle">simulasi ojol malam • bandung • jam 01:12</div>
+      <div class="btn-row" style="max-width:600px;margin:14px auto">${nightButtons}</div>
       <div class="controls-help">
         <span><kbd>W</kbd>/<kbd>S</kbd></span><span>gas / rem & mundur</span>
         <span><kbd>A</kbd>/<kbd>D</kbd></span><span>belok</span>
@@ -54,10 +62,11 @@ export class Screens {
       <p style="max-width:520px">Kumpulkan uang untuk pulang kampung. Terima orderan yang normal.
       Tolak yang tidak normal. Percaya chat-mu. Percaya kaca spion-mu.
       <br><b style="color:var(--warn)">Setiap anomali selalu meninggalkan satu tanda.</b></p>
-      <button class="btn primary" id="btnStart" style="font-size:16px;padding:12px 34px">MULAI MALAM 1</button>
-      <div class="best-score">skor terbaik malam 1: ${best}</div>`;
+      <div class="best-score">skor terbaik: ${best}</div>`;
     el.appendChild(panel);
-    panel.querySelector('#btnStart')!.addEventListener('click', () => onStart());
+    panel.querySelectorAll('button[data-night]').forEach((b) => {
+      b.addEventListener('click', () => onPick(Number((b as HTMLElement).dataset.night)));
+    });
   }
 
   showInterlude(lines: string[], onDone: () => void): void {
@@ -103,31 +112,57 @@ export class Screens {
     panel.querySelector('#btnSkip')!.addEventListener('click', done);
   }
 
-  showNightEnd(stats: NightStats, ok: boolean, h: { onRetry: () => void; onTitle: () => void }): void {
+  showNightEnd(
+    night: number,
+    stats: NightStats,
+    ok: boolean,
+    h: { onRetry: () => void; onTitle: () => void; onNext?: () => void },
+  ): void {
     const el = this.screen();
     const panel = document.createElement('div');
-    panel.className = 'panel';
+    const nextBtn = ok && h.onNext
+      ? `<button class="btn primary" id="btnNext">LANJUT MALAM ${night + 1}</button>`
+      : '';
     panel.innerHTML = ok
-      ? `<h2>MALAM 1 SELESAI</h2>
+      ? `<h2>MALAM ${night} SELESAI</h2>
          <p>Fajar menyingsing. Kamu masih bisa merasakan tanganmu gemetar di setang.</p>
          <div class="stats">pendapatan: <b>Rp ${stats.money.toLocaleString('id-ID')}</b> / kuota Rp ${stats.quota.toLocaleString('id-ID')}<br>
          skor: <b>${stats.score}</b> • rating: ${stats.rating.toFixed(1)}★<br>
          orderan sehat diantar: ${stats.delivered} • anomali dihindari: ${stats.rejectedAnoms}</div>
-         <p style="color:var(--muted)">Malam 2 — gelapnya lebih pandai bersembunyi. (segera)</p>`
-      : `<h2>KUOTA BELUM TERPENUHI</h2>
+         <p style="color:var(--muted)">${h.onNext ? 'Malam berikutnya menanti — dan gelapnya lebih pandai bersembunyi.' : 'selesai.'}</p>`
+      : `<h2>MALAM ${night} GAGAL</h2>
          <p>Kamu tidak akan bisa pulang kampung dengan uang segini.
          Besok malam kamu turun ke jalan lagi — seperti atau tidak.</p>
          <div class="stats">pendapatan: <b>Rp ${stats.money.toLocaleString('id-ID')}</b> / kuota Rp ${stats.quota.toLocaleString('id-ID')}<br>
          skor: <b>${stats.score}</b></div>`;
     const btns = document.createElement('div');
     btns.className = 'btn-row';
-    btns.style.maxWidth = '380px';
-    btns.innerHTML = `<button class="btn primary" id="btnRetry">ULANGI MALAM</button>
+    btns.style.maxWidth = '460px';
+    btns.innerHTML = `${nextBtn}<button class="btn" id="btnRetry">ULANGI</button>
       <button class="btn" id="btnTitle">JUDUL</button>`;
     panel.appendChild(btns);
     el.appendChild(panel);
     panel.querySelector('#btnRetry')!.addEventListener('click', () => h.onRetry());
     panel.querySelector('#btnTitle')!.addEventListener('click', () => h.onTitle());
+    if (h.onNext) panel.querySelector('#btnNext')!.addEventListener('click', () => h.onNext!());
+  }
+
+  /** twist malam 5 — ending setelah mengantar penumpang terakhir */
+  showEnding(h: { onTitle: () => void }): void {
+    const el = this.screen();
+    const panel = document.createElement('div');
+    panel.className = 'panel';
+    panel.innerHTML = `
+      <h2>FAJAR. TERMINAL CISAYONG.</h2>
+      <p>Kamu sampai. Uang cukup. Tiket pulang sudah di tangan.
+      Di bus, kamu menutup mata untuk pertama kalinya sejak Senin.</p>
+      <p>Di kaca jendela — pantulanmu tersenyum.<br>Padahal kamu tidak.</p>
+      <p>…dan di kursi belakang pikapan, seseorang berbisik:<br>
+      <b style="color:var(--accent)">"terima kasih sudah mengantarku pulang."</b></p>
+      <h2 style="font-size:22px;margin-top:10px">JEMPUTAN TERAKHIR — TAMAT</h2>
+      <button class="btn" id="btnEndTitle">KEMBALI KE JUDUL</button>`;
+    el.appendChild(panel);
+    panel.querySelector('#btnEndTitle')!.addEventListener('click', () => h.onTitle());
   }
 
   showGameOver(h: { onRetry: () => void }): void {

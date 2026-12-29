@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import type { Rng } from '../rng';
 import { pick } from '../rng';
 
-export type PassengerLook = 'normal' | 'faceless' | 'silhouette';
+export type PassengerLook = 'normal' | 'faceless' | 'silhouette' | 'reversed' | 'tall' | 'subtle';
 
 const CLOTHES = [0x2a3548, 0x3a2f3e, 0x24402f, 0x463722, 0x50321f, 0x3d3d47];
 const HELMETS = [0x8a2f2f, 0x2f4f8a, 0x274827, 0x555f6e];
@@ -12,6 +12,8 @@ export class PassengerRig {
   private readonly head: THREE.Object3D;
   private readonly torso: THREE.Mesh;
   private readonly look: PassengerLook;
+  /** seat yaw offset (anomaly #3 sits facing BACKWARD) */
+  readonly yawOffset: number = 0;
 
   constructor(look: PassengerLook, rng: Rng) {
     this.look = look;
@@ -62,6 +64,9 @@ export class PassengerRig {
       this.head = head;
     }
     this.group.visible = false;
+    if (look === 'reversed') this.yawOffset = Math.PI;
+    if (look === 'tall') this.group.scale.y = 1.3;
+    if (look === 'subtle') this.head.rotation.z = 0.16; // kepala sedikit miring — detail yang "salah"
   }
 
   /** seated = parented logically behind the bike; stare/escalate drive the creepy motion. */

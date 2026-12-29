@@ -1,4 +1,4 @@
-import { ECO, NIGHT } from '../constants';
+import { ECO, type NightCfg } from '../constants';
 import { pick, randInt, type Rng } from '../rng';
 import type { ArchId, OrderDef, Vec2 } from '../types';
 import { pathPoints, polyLength, routePath, snapNode, type RoadGraph } from '../world/graph';
@@ -56,17 +56,24 @@ const CUSTOMER_NAMES: Record<string, string[]> = {
 };
 
 /**
- * Night deck generation. Night 1: 4 normals (incl. one high-fare noise)
- * + 2 anomalies drawn from the 4 night-1 archetypes.
+ * Night deck generation from the per-night config: normal orders + N anomalies
+ * drawn from the night's archetype pool (malam 5 menambahkan orderan terakhir
+ * yang tidak bisa ditolak).
  */
-export function generateNight(rng: Rng, graph: RoadGraph, spawn: Vec2, forceArch?: ArchId | null): OrderPlan[] {
-  const archs: ArchId[] = ['faceless', 'creepydest', 'goldfare', 'deadchat'];
+export function generateNight(
+  rng: Rng,
+  graph: RoadGraph,
+  spawn: Vec2,
+  cfg: NightCfg,
+  forceArch?: ArchId | null,
+): OrderPlan[] {
+  const archs: ArchId[] = [...cfg.pool];
   // deterministic shuffle
   for (let i = archs.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
     [archs[i], archs[j]] = [archs[j], archs[i]];
   }
-  const chosenAnoms = archs.slice(0, NIGHT.anomalySlots);
+  const chosenAnoms = archs.slice(0, cfg.anomalySlots);
   if (forceArch && !chosenAnoms.includes(forceArch)) {
     chosenAnoms[0] = forceArch;
   }
@@ -77,27 +84,36 @@ export function generateNight(rng: Rng, graph: RoadGraph, spawn: Vec2, forceArch
     [normalTpls[i], normalTpls[j]] = [normalTpls[j], normalTpls[i]];
   }
 
-  const deck: { tpl: string; kind: 'normal' | 'anom'; arch: ArchId | null }[] = [
-    ...normalTpls.map((t) => ({ tpl: t, kind: 'normal' as const, arch: null })),
-    ...chosenAnoms.map((a) => ({ tpl: a, kind: 'anom' as const, arch: a })),
-  ];
+  const normalCount = Math.max(1, cfg.orderCount - cfg.anomalySlots - (cfg.finalRide ? 1 : 0));
+  const deck: { tpl: string; kind: 'normal' | 'anom'; arch: ArchId | null; final?: boolean }[] = [];
+  for (let i = 0; i < normalCount; i++) {
+    deck.push({ tpl: normalTpls[i % normalTpls.length], kind: 'normal', arch: null });
+  }
+  for (const a of chosenAnoms) {
+    deck.push({ tpl: a, kind: 'anom', arch: a });
+  }
   for (let i = deck.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
     [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+  if (cfg.finalRide) {
+    const finalArch = chosenAnoms[0];
+    deck.push({ tpl: finalArch, kind: 'anom', arch: finalArch, final: true });
   }
 
   const plans: OrderPlan[] = [];
   let anchor = spawn; // successive pickups chain across the city
   for (let idx = 0; idx < deck.length; idx++) {
     const slot = deck[idx];
+    const isFinal = !!slot.final;
     const pickupIdx = pickNode(graph, rng, {
       degree: 2,
-      minDistFrom: { x: anchor.x, z: anchor.z, d: 500 },
+      minDistFrom: { x: anchor.x, z: anchor.z, d: isFinal ? 650 : 500 },
     });
     if (pickupIdx === null) continue;
     const destIdx = pickNode(graph, rng, {
       degree: 2,
-      minDistFrom: { x: graph.nodes[pickupIdx].x, z: graph.nodes[pickupIdx].z, d: 600 },
+      minDistFrom: { x: graph.nodes[pickupIdx].x, z: graph.nodes[pickupIdx].z, d: isFinal ? 900 : 600 },
     });
     if (destIdx === null) continue;
 
@@ -124,7 +140,7 @@ export function generateNight(rng: Rng, graph: RoadGraph, spawn: Vec2, forceArch
     const customer = pick(rng, names);
 
     const def: OrderDef = {
-      id: `n1-${idx}`,
+      id: `n${cfg.orderCount}-${idx}`,
       kind: slot.kind,
       arch: slot.arch,
       tpl: slot.tpl,
@@ -135,12 +151,15 @@ export function generateNight(rng: Rng, graph: RoadGraph, spawn: Vec2, forceArch
       pickup: { x: pn.x, z: pn.z },
       dest: { x: dn.x, z: dn.z },
       routeLenM: routeLen,
-      etaSec: Math.round((routeLen / 8) * 1.15 + 45),
-      tell: slot.arch === 'faceless' ? 'physical'
-        : slot.arch === 'deadchat' ? 'chat'
+      etaSec: Math.round((routeLen / 8) * 1.15 + 45 + (isFinal ? 30 : 0)),
+      tell: slot.arch === 'faceless' || slot.arch === 'mirrorshade' || slot.arch === 'reversed'
+        || slot.arch === 'tall' || slot.arch === 'noreflection' || slot.arch === 'silhouette'
+        || slot.arch === 'twin' ? 'physical'
+        : slot.arch === 'deadchat' || slot.arch === 'knownname' || slot.arch === 'subtle' ? 'chat'
         : slot.arch === 'creepydest' ? 'dest'
         : slot.arch === 'goldfare' ? 'fare'
         : null,
+      final: isFinal || undefined,
       noise,
     };
     plans.push({ def, routeToPickup: routeToPickup ?? routeToDest, routeToDest, script: makeChatScript(def) });
@@ -149,6 +168,6 @@ export function generateNight(rng: Rng, graph: RoadGraph, spawn: Vec2, forceArch
   return plans;
 }
 
-export function quotaMet(money: number): boolean {
-  return money >= NIGHT.quota;
+export function quotaMet(money: number, quota: number): boolean {
+  return money >= quota;
 }

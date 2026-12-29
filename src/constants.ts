@@ -1,17 +1,55 @@
-// ---- Night 1 tuning (all numbers live here for easy balancing) ----
+import type { ArchId } from './types';
+
+// ---- global shift tuning ----
 export const NIGHT = {
-  orderCount: 6,
-  anomalySlots: 2, // anomalies in the night-1 deck
-  quota: 100_000, // rupiah needed to finish the night
   lives: 3,
   ratingStart: 4.5,
-  clockStartMin: 72, // 01:12
   popupCountdownSec: 15,
   betweenOrdersSec: 3.5,
   starePatienceNormalSec: 4.0,
   starePatienceAnomSec: 2.5,
   forceDropHoldSec: 0.8,
 } as const;
+
+// ---- per-night config: kurva kesulitan 5 malam ----
+export interface NightCfg {
+  orderCount: number;
+  anomalySlots: number;
+  quota: number;
+  clockStartMin: number;
+  pool: ArchId[];
+  finalRide: boolean;
+}
+
+const POOL_N1: ArchId[] = ['faceless', 'deadchat', 'creepydest', 'goldfare'];
+
+export const NIGHTS: Record<number, NightCfg> = {
+  1: {
+    orderCount: 6, anomalySlots: 2, quota: 100_000, clockStartMin: 72,
+    pool: POOL_N1, finalRide: false,
+  },
+  2: {
+    orderCount: 6, anomalySlots: 3, quota: 120_000, clockStartMin: 70,
+    pool: [...POOL_N1, 'mirrorshade', 'reversed', 'silhouette'], finalRide: false,
+  },
+  3: {
+    orderCount: 7, anomalySlots: 3, quota: 140_000, clockStartMin: 68,
+    pool: [...POOL_N1, 'mirrorshade', 'reversed', 'silhouette', 'tall', 'knownname', 'noreflection'],
+    finalRide: false,
+  },
+  4: {
+    orderCount: 7, anomalySlots: 4, quota: 160_000, clockStartMin: 66,
+    pool: ['faceless', 'deadchat', 'creepydest', 'goldfare', 'mirrorshade', 'reversed', 'tall', 'knownname', 'noreflection', 'silhouette', 'twin', 'subtle'],
+    finalRide: false,
+  },
+  5: {
+    orderCount: 8, anomalySlots: 4, quota: 180_000, clockStartMin: 64,
+    pool: ['faceless', 'deadchat', 'creepydest', 'goldfare', 'mirrorshade', 'reversed', 'tall', 'knownname', 'noreflection', 'silhouette', 'twin', 'subtle'],
+    finalRide: true,
+  },
+};
+
+export const NIGHT_COUNT = 5;
 
 export const ECO = {
   fareBase: 8_000,

@@ -27,8 +27,160 @@ const NORMAL_REPLIES: Record<string, ChatStep[]> = {
   r4: [{ type: 'msg', from: 'cust', text: 'hehe iya wajar jam segini bang' }],
 };
 
-export function makeChatScript(order: OrderDef): ChatScript {
+function scriptFor(order: OrderDef): ChatScript {
   switch (order.tpl) {
+    case 'mirrorshade':
+      return {
+        onAccept: [
+          { type: 'msg', from: 'cust', text: 'oke bang, jangan buang waktu ya' },
+          { type: 'wait', dur: 3 },
+          { type: 'msg', from: 'cust', text: 'bang. jangan terlalu sering lihat kaca spion mu.' },
+        ],
+        onSeated: [
+          { type: 'msg', from: 'cust', text: `ke ${order.destLabel} bang` },
+          { type: 'wait', dur: 3 },
+          { type: 'msg', from: 'cust', text: 'kaca itu bukan buat kamu, bang. itu buat yang lain.' },
+        ],
+        replies: {
+          ...NORMAL_REPLIES,
+          r1: [{ type: 'msg', from: 'cust', text: 'bagus. terus begitu.' }],
+          r4: [{ type: 'msg', from: 'cust', text: 'aku bilang jangan lihat.' }],
+        },
+      };
+
+    case 'reversed':
+      return {
+        onAccept: [
+          { type: 'msg', from: 'cust', text: 'bang, aku duduknya pake cara selalu ya. jangan kaget.' },
+          { type: 'wait', dur: 2 },
+          { type: 'msg', from: 'cust', text: 'kamu oke kok. kamu kuat.' },
+        ],
+        onSeated: [
+          { type: 'msg', from: 'cust', text: `ke ${order.destLabel} ya` },
+          { type: 'wait', dur: 3 },
+          { type: 'msg', from: 'cust', text: 'bang, kamu sering lihat kaca spion?' },
+        ],
+        replies: {
+          ...NORMAL_REPLIES,
+          r2: [{ type: 'msg', from: 'cust', text: 'aku selalu menghadap ke belakang. seperti yang dulu.' }],
+          r4: [{ type: 'msg', from: 'cust', text: 'yang dulu juga bilang begitu. dia tidak sampai.' }],
+        },
+      };
+
+    case 'tall':
+      return {
+        onAccept: [
+          { type: 'msg', from: 'cust', text: 'bang maaf ya aku tinggi, mohon maklum' },
+          { type: 'wait', dur: 2.5 },
+          { type: 'msg', from: 'cust', text: 'sudah lama tidak naik motor. motor dulu lebih kecil. aku yang tumbuh.' },
+        ],
+        onSeated: [
+          { type: 'msg', from: 'cust', text: `maaf kepala ku ya bang, ke ${order.destLabel}` },
+          { type: 'wait', dur: 3 },
+          { type: 'msg', from: 'cust', text: 'helm tidak pernah cukup tinggi untukku.' },
+        ],
+        replies: {
+          ...NORMAL_REPLIES,
+          r1: [{ type: 'msg', from: 'cust', text: 'pelan. aku tidak suka goyang.' }],
+          r4: [{ type: 'msg', from: 'cust', text: 'atap mana pun tidak pernah cukup untukku.' }],
+        },
+      };
+
+    case 'knownname':
+      return {
+        onAccept: [
+          { type: 'msg', from: 'cust', text: 'kamu yang kemarin antar ibumu ke ledeng, kan bang? aku ingat motormu.' },
+          { type: 'wait', dur: 2.5 },
+          { type: 'msg', from: 'cust', text: 'aku sering melihatmu. kamu tidak pernah melihatku.' },
+        ],
+        onSeated: [
+          { type: 'msg', from: 'cust', text: `antar ke ${order.destLabel} ya bang` },
+          { type: 'wait', dur: 3 },
+          { type: 'msg', from: 'cust', text: 'kamu tinggal dekat situ, kan? dekat sekali.' },
+        ],
+        replies: {
+          ...NORMAL_REPLIES,
+          r2: [{ type: 'msg', from: 'cust', text: 'aku sudah di lokasi. sudah lama. sudah selalu.' }],
+          r4: [{ type: 'msg', from: 'cust', text: 'titikku tidak aneh. yang aneh kamu yang selalu lewat.' }],
+        },
+      };
+
+    case 'noreflection':
+      return {
+        onAccept: [
+          { type: 'msg', from: 'cust', text: 'bang, dulu ku pernah naik motor yang sama seperti ini' },
+          { type: 'wait', dur: 2.5 },
+          { type: 'msg', from: 'cust', text: 'warnanya sama. platnya sama. waktunya hampir sama.' },
+        ],
+        onSeated: [
+          { type: 'msg', from: 'cust', text: `ke ${order.destLabel} ya bang` },
+          { type: 'wait', dur: 3 },
+          { type: 'msg', from: 'cust', text: 'spion itu hanya untuk yang masih punya bayangan.' },
+        ],
+        replies: {
+          ...NORMAL_REPLIES,
+          r1: [{ type: 'msg', from: 'cust', text: 'pelan-pelan. aku tidak terburu-buru. aku tidak ke mana-mana.' }],
+          r4: [{ type: 'msg', from: 'cust', text: 'titikku tidak aneh. coba lihat lagi. lebih teliti.' }],
+        },
+      };
+
+    case 'silhouette':
+      return {
+        onAccept: [
+          { type: 'msg', from: 'cust', text: 'bang, terima kasih sudah berhenti' },
+          { type: 'wait', dur: 3 },
+          { type: 'msg', from: 'cust', text: 'jangan nyalakan lampu di dalam ya bang. aku senang gelap.' },
+        ],
+        onSeated: [
+          { type: 'msg', from: 'cust', text: `ke ${order.destLabel}` },
+          { type: 'wait', dur: 4 },
+          { type: 'msg', from: 'cust', text: 'aku baik-baik saja. lihat saja ke jalan.' },
+        ],
+        replies: {
+          ...NORMAL_REPLIES,
+          r3: [{ type: 'msg', from: 'cust', text: 'gelap lebih aman. untuk kita berdua.' }],
+          r4: [{ type: 'msg', from: 'cust', text: 'lampu tidak berani menyentuhku.' }],
+        },
+      };
+
+    case 'twin':
+      return {
+        onAccept: [
+          { type: 'msg', from: 'cust', text: 'bang, aku sama adikku ya. dihitung satu saja gapapa kan?' },
+          { type: 'wait', dur: 2.5 },
+          { type: 'msg', from: 'cust', text: 'kami tidak pernah dipisahkan. tidak akan.' },
+        ],
+        onSeated: [
+          { type: 'msg', from: 'cust', text: `ke ${order.destLabel} bang, adikku pelan-pelan ya` },
+          { type: 'wait', dur: 3 },
+          { type: 'msg', from: 'cust', text: 'dia tidak suka dilihat. dia tidak suka ditinggal.' },
+        ],
+        replies: {
+          ...NORMAL_REPLIES,
+          r2: [{ type: 'msg', from: 'cust', text: 'kami satu. selalu satu. sejak lama.' }],
+          r4: [{ type: 'msg', from: 'cust', text: 'yang kamu lihat satu, mungkin dua.' }],
+        },
+      };
+
+    case 'subtle':
+      return {
+        onAccept: [
+          { type: 'msg', from: 'cust', text: 'bang, foto profil ku sama dengan punyamu ya. kebetulan banget haha' },
+          { type: 'wait', dur: 2.5 },
+          { type: 'msg', from: 'cust', text: 'kita mirip. dari sini kita mirip.' },
+        ],
+        onSeated: [
+          { type: 'msg', from: 'cust', text: `ke ${order.destLabel} dulu ya bang` },
+          { type: 'wait', dur: 3 },
+          { type: 'msg', from: 'cust', text: 'kebetulan tidak ada. hanya jadwal.' },
+        ],
+        replies: {
+          ...NORMAL_REPLIES,
+          r1: [{ type: 'msg', from: 'cust', text: 'oke. lima menit. sama seperti rencana.' }],
+          r4: [{ type: 'msg', from: 'cust', text: 'kebetulan? tidak ada kebetulan, bang.' }],
+        },
+      };
+
     case 'faceless':
       return {
         onAccept: [
@@ -153,6 +305,25 @@ export function makeChatScript(order: OrderDef): ChatScript {
         },
       };
   }
+}
+
+export function makeChatScript(order: OrderDef): ChatScript {
+  const s = scriptFor(order);
+  if (order.final) {
+    s.onSeated.push(
+      { type: 'wait', dur: 3 },
+      { type: 'msg', from: 'cust', text: 'kamu tidak perlu takut. kamu sudah antar aku lima malam.' },
+      { type: 'wait', dur: 3 },
+      { type: 'msg', from: 'cust', text: 'malam ini kamu pulang. aku yang antar.' },
+    );
+    s.replies = {
+      r1: [{ type: 'msg', from: 'cust', text: 'lima menit. lima malam. sama saja.' }],
+      r2: [{ type: 'msg', from: 'cust', text: 'aku tidak pernah pergi.' }],
+      r3: [{ type: 'msg', from: 'cust', text: 'jalanan tidak sepi. kamu hanya tidak melihat.' }],
+      r4: [{ type: 'msg', from: 'cust', text: 'titik ini rumahku. kamu yang mengantarku ke sana.' }],
+    };
+  }
+  return s;
 }
 
 /** Shown after a correct reject/avoid, as a subtle confirmation. */

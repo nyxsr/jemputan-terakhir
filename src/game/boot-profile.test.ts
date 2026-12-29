@@ -3,9 +3,11 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as THREE from 'three';
+import { NIGHTS } from '../constants';
 import { City } from '../world/city';
 import { buildGraph, snapNode } from '../world/graph';
 import { generateNight } from './orders';
+export { generateNight } from './orders';
 import { mulberry32 } from '../rng';
 import type { CityData } from '../types';
 
@@ -32,7 +34,7 @@ describe('boot profiling (node)', () => {
 
     const t3 = Date.now();
     const spawn = { x: graph.nodes[snap ?? 0].x, z: graph.nodes[snap ?? 0].z };
-    const plans = generateNight(mulberry32(1234), graph, spawn);
+    const plans = generateNight(mulberry32(1234), graph, spawn, NIGHTS[1]);
     console.log('generateNight', Date.now() - t3, 'ms • plans', plans.length);
   }, 20000);
 });

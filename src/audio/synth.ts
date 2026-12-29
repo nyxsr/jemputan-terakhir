@@ -182,4 +182,27 @@ export class AudioSynth {
     const f0 = 600 + Math.random() * 300;
     this.blip(f0, 1.4, 'sawtooth', 0.028, 0, f0 * 0.4);
   }
+
+  /** close, quiet whispering — bandpassed noise with a wobbling filter */
+  whisper(): void {
+    if (!this.ctx || !this.master || !this.noiseBuffer) return;
+    const t = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    src.loop = true;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'bandpass';
+    f.frequency.setValueAtTime(700, t);
+    f.frequency.linearRampToValueAtTime(1400, t + 0.8);
+    f.frequency.linearRampToValueAtTime(650, t + 1.6);
+    f.Q.value = 5;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(0.055, t + 0.3);
+    g.gain.linearRampToValueAtTime(0.02, t + 0.9);
+    g.gain.linearRampToValueAtTime(0.0001, t + 1.7);
+    src.connect(f).connect(g).connect(this.master);
+    src.start(t, Math.random());
+    src.stop(t + 1.8);
+  }
 }

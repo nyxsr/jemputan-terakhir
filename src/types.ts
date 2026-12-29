@@ -26,7 +26,19 @@ export interface CityData {
   buildings: BuildingData[];
 }
 
-export type ArchId = 'faceless' | 'deadchat' | 'creepydest' | 'goldfare';
+export type ArchId =
+  | 'faceless'      // wajah kosong/rata
+  | 'deadchat'      // typing tanpa pesan, nomor tidak aktif
+  | 'creepydest'    // tujuan tidak masuk akal
+  | 'goldfare'      // tarif absurd
+  | 'mirrorshade'   // terlihat di spion, kursi kosong saat menoleh
+  | 'reversed'      // duduk menghadap belakang, menatapmu
+  | 'tall'          // terlalu tinggi, kepala menempel
+  | 'knownname'     // chat menyebut hal pribadimu
+  | 'noreflection'  // terlihat saat menoleh, TIDAK muncul di spion
+  | 'silhouette'    // siluet hitam pekat tak bergerak
+  | 'twin'          // dua penumpang padahal order satu
+  | 'subtle';       // tampak normal; detail-detail salah
 export type OrderKind = 'normal' | 'anom';
 export type TellKind = 'physical' | 'chat' | 'dest' | 'fare';
 
@@ -53,4 +65,6 @@ export interface OrderDef {
   tell: TellKind | null;
   /** normal orders that merely look suspicious (high fare noise) */
   noise: boolean;
+  /** malam 5: orderan terakhir yang tidak bisa ditolak */
+  final?: boolean;
 }

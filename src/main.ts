@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { NIGHT_COUNT } from './constants';
 import { AudioSynth } from './audio/synth';
 import { Ambient } from './game/ambient';
 import { NightController, type NightResult } from './game/night';
@@ -66,6 +67,7 @@ async function boot(): Promise<void> {
 
   const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 1400);
   camera.rotation.order = 'YXZ';
+  camera.layers.enable(2); // layer penumpang Refleksi Hilang (hanya kamera utama)
 
   const miniMap = new MiniMap(city.bounds, data.roads);
   phone.attachMap(miniMap);
@@ -78,9 +80,106 @@ async function boot(): Promise<void> {
   });
 
   let state: 'title' | 'playing' | 'paused' | 'ended' = 'title';
-  screens.showTitle(bestScore(), () => startNight(true));
+  let currentNight = 1;
+
+  function unlockedMax(): number {
+    return Math.min(NIGHT_COUNT, Math.max(1, Number(localStorage.getItem('jt-unlocked') ?? 1) || 1));
+  }
+
+  const INTERLUDES: Record<number, string[]> = {
+    1: [
+      'MALAM 1 — SENIN, 01:12.',
+      '"Radio kota: warga Gang Cikutra melaporkan seorang penumpang yang turun di depan rumah mereka pukul dua pagi. Tidak ada yang mengetuk pintu. Tidak ada jejak."',
+      'Kamu butuh Rp 100.000 malam ini. Ibu menunggu kabar soal tiket pulang kampung.',
+      'Awas radiomu. Awas chat aneh. Awas yang duduk di belakangmu.',
+    ],
+    2: [
+      'MALAM 2 — SELASA, 00:58.',
+      '"Radio kota: petugas menyisir Jalan Cihampelas setelah seorang driver melapor melihat penumpang menghilang dari kursi belakangnya di lampu merah. Motornya utuh. Kursinya dingin."',
+      'Kuota malam ini Rp 120.000. Kata driver senior, yang duduk menatap ke belakang tidak pernah turun di alamat manapun.',
+      'Spionmu bukan hiasan. Tapi jangan percaya spion sepenuhnya.',
+    ],
+    3: [
+      'MALAM 3 — RABU, 00:41.',
+      '"Berita daerah: keluarga di Antapani masih menunggu kabar anaknya yang pulang shift malam. Motornya ditemukan utuh. Helmenya juga. Tapi bukan dia."',
+      'Rp 140.000 sebelum subuh. Jangan percaya penumpang yang menyebut namamu — atau jalan tempat kamu tinggal.',
+      'Kalau dia tidak muncul di spion, ia tetap di sana. Itu lebih buruk.',
+    ],
+    4: [
+      'MALAM 4 — KAMIS, 00:27.',
+      '"Stasiun kereta Bandung mencatat penumpang tanpa tiket naik kereta yang sama setiap malam, berimpit dua orang — meski hanya ada satu kursi."',
+      'Rp 160.000. Malam ini mereka jago berpura-pura normal. Chat mereka manis. Wajah mereka sopan.',
+      'Bila ragu — ragulah. Ragu lebih murah daripada nyawa.',
+    ],
+    5: [
+      'MALAM 5 — JUMAT, 00:12.',
+      '"Radio gelombang pendek menangkap siaran berulang dari frekuensi tak dikenal: pulang… pulang… pulang…"',
+      'Malam terakhir. Rp 180.000, lalu tiket pulang kampung dibeli. Ibu menunggu.',
+      'Setelah order terakhir malam ini — kamu pulang. Apa pun yang duduk di belakangmu.',
+    ],
+  };
+
+  function showTitle(): void {
+    const max = unlockedMax();
+    const nights = Array.from({ length: NIGHT_COUNT }, (_, i) => ({ n: i + 1, unlocked: i + 1 <= max }));
+    screens.showTitle(nights, bestScore(), (n) => startNight(n, true));
+  }
+
+  function startNight(n: number, withInterlude: boolean): void {
+    currentNight = Math.max(1, Math.min(NIGHT_COUNT, n));
+    audio.unlock();
+    phone.open();
+    bike.reset(spawn.x, spawn.z, 0);
+    state = 'playing';
+    if (withInterlude) {
+      screens.showInterlude(INTERLUDES[currentNight] ?? INTERLUDES[1], () => {
+        screens.hideAll();
+        night.begin(currentNight); // mulai hitungan mundur setelah interlude ditutup
+      });
+    } else {
+      night.begin(currentNight);
+      screens.hideAll();
+    }
+  }
+
+  function onNightEnd(res: NightResult): void {
+    state = 'ended';
+    saveBest(res.score);
+    if (res.ending) {
+      phone.close();
+      screens.showEnding({
+        onTitle: () => {
+          state = 'title';
+          showTitle();
+        },
+      });
+      return;
+    }
+    if (res.ok && res.night >= unlockedMax() && res.night < NIGHT_COUNT) {
+      localStorage.setItem('jt-unlocked', String(res.night + 1));
+    }
+    const stats: NightStats = {
+      money: res.money, quota: res.quota, score: res.score, rating: res.rating,
+      delivered: res.delivered, rejectedAnoms: res.rejectedAnoms,
+    };
+    phone.close();
+    if (res.dead) {
+      screens.showGameOver({ onRetry: () => startNight(currentNight, false) });
+    } else {
+      screens.showNightEnd(res.night, stats, res.ok, {
+        onRetry: () => startNight(currentNight, false),
+        onTitle: () => {
+          state = 'title';
+          showTitle();
+        },
+        onNext: res.ok && res.night < NIGHT_COUNT ? () => startNight(res.night + 1, true) : undefined,
+      });
+    }
+  }
+
+  showTitle();
   if (params.has('skipmenu')) {
-    startNight(false); // dev helper: http://localhost:5173/?skipmenu
+    startNight(Number(params.get('night') ?? 1) || 1, false); // dev helper: ?skipmenu (&night=2..5)
   }
   if (params.has('maptab')) {
     phone.focusTab('map'); // dev helper: langsung buka tab peta untuk screenshot
@@ -95,48 +194,6 @@ async function boot(): Promise<void> {
   }
   if (params.has('debug')) {
     document.getElementById('debug')!.classList.remove('hidden');
-  }
-
-  function startNight(withInterlude: boolean): void {
-    audio.unlock();
-    phone.open();
-    bike.reset(spawn.x, spawn.z, 0);
-    state = 'playing';
-    if (withInterlude) {
-      screens.showInterlude([
-        'MALAM 1 — SENIN, 01:12.',
-        '"Radio kota: warga Gang Cikutra melaporkan seorang penumpang yang turun di depan rumah mereka pukul dua pagi. Tidak ada yang mengetuk pintu. Tidak ada jejak."',
-        'Kamu butuh Rp 100.000 malam ini. Ibu menunggu kabar soal tiket pulang kampung.',
-        'Awas radiomu. Awas chat aneh. Awas yang duduk di belakangmu.',
-      ], () => {
-        screens.hideAll();
-        night.begin(); // mulai hitungan mundur setelah interlude ditutup
-      });
-    } else {
-      night.begin();
-      screens.hideAll();
-    }
-  }
-
-  function onNightEnd(res: NightResult): void {
-    state = 'ended';
-    saveBest(res.score);
-    const stats: NightStats = {
-      money: res.money, quota: res.quota, score: res.score, rating: res.rating,
-      delivered: res.delivered, rejectedAnoms: res.rejectedAnoms,
-    };
-    phone.close();
-    if (res.dead) {
-      screens.showGameOver({ onRetry: () => startNight(false) });
-    } else {
-      screens.showNightEnd(stats, res.ok, {
-        onRetry: () => startNight(false),
-        onTitle: () => {
-          state = 'title';
-          screens.showTitle(bestScore(), () => startNight(true));
-        },
-      });
-    }
   }
 
   window.addEventListener('resize', () => {
@@ -166,12 +223,12 @@ async function boot(): Promise<void> {
         state = 'paused';
         screens.showPause({
           onResume: () => { state = 'playing'; screens.hidePause(); },
-          onRestart: () => { screens.hidePause(); startNight(false); },
+          onRestart: () => { screens.hidePause(); startNight(currentNight, false); },
           onTitle: () => {
             screens.hidePause();
             state = 'title';
             phone.close();
-            screens.showTitle(bestScore(), () => startNight(true));
+            showTitle();
           },
         });
       } else if (state === 'paused') {
