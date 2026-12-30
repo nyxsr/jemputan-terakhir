@@ -63,6 +63,12 @@ export interface Lamp {
   flicker: boolean;
 }
 
+interface ShopPractical {
+  position: THREE.Vector3;
+  color: THREE.Color;
+  flicker: boolean;
+}
+
 interface GeoBucket { pos: number[]; nor: number[]; col: number[] }
 interface WallBucket extends GeoBucket { uv: number[]; idx: number[] }
 interface BasicBucket { pos: number[]; col: number[]; rnd?: number[] }
@@ -331,6 +337,9 @@ export class City {
   private readonly colliders: Map<string, RingCollider[]> = new Map();
   private readonly nameHash = new Map<string, { name: string; x: number; z: number }[]>();
   private readonly dynLights: THREE.PointLight[] = [];
+  private readonly shopPracticals = new Map<string, ShopPractical[]>();
+  private readonly sodium = new THREE.Color(0xffb35c);
+  private activeShop?: ShopPractical;
   private readonly roadHash = new Map<string, RoadSeg[]>();
   private readonly sidewalkHash = new Map<string, SidewalkStrip[]>();
   private facadeTex: THREE.Texture | null = null;
@@ -1123,7 +1132,11 @@ export class City {
           if (h >= 3.8 && hash01(seed * 419 + i * 17 + tIdx) < 0.42) {
             const shw = Math.min(half + 0.7, len / 2 - 0.7);
             const signCol = srgb(SIGN_COLORS[Math.floor(hash01(seed * 431 + tIdx + i) * SIGN_COLORS.length) % SIGN_COLORS.length], 2.6);
-            if (this.opts.emissiveFx !== false && hash01(seed * 433 + tIdx + i) < 0.3) {
+            const dying = this.opts.emissiveFx !== false && hash01(seed * 433 + tIdx + i) < 0.3;
+            if (this.opts.emissiveFx !== false) {
+              this.addShopPractical(bx + nx * 0.42, 3.18, bz + nz * 0.42, signCol, dying);
+            }
+            if (dying) {
               // dying neon: occasional dropouts (aRand ≥ 0.5 → neon style)
               pushLitQuad(flick, bx, bz, dx, dz, nx, nz, shw, 3.35, 0.26, 0.1,
                 signCol, 0.5 + hash01(seed * 443 + tIdx) * 0.5);
@@ -1138,7 +1151,7 @@ export class City {
               [pcx + dx * 1.2 - nx * 1.4, 0.06, pcz + dz * 1.2 - nz * 1.4],
               [pcx + dx * 1.2 + nx * 1.4, 0.06, pcz + dz * 1.2 + nz * 1.4],
               [pcx - dx * 1.2 + nx * 1.4, 0.06, pcz - dz * 1.2 + nz * 1.4],
-            ], srgb(0x9a8050, 1.15));
+            ], signCol.clone().multiplyScalar(0.14));
           } else if (hash01(seed * 523 + tIdx * 3 + i) < 0.35) {
             // no sign: only some interiors spill a pool
             const pcx = bx + nx * 1.5;
@@ -1234,6 +1247,7 @@ export class City {
       roadProbe: (x, z, exclude) => this.roadProbe(x, z, exclude),
       addRectCollider: (ring, minX, maxX, minZ, maxZ) => this.addRingCollider(ring, minX, maxX, minZ, maxZ),
       roofSpots: this.roofSpots,
+      addPractical: (x, y, z, rgb) => this.addShopPractical(x, y, z, new THREE.Color(...rgb), false),
       lamps: this.lamps,
       emissiveFx: this.opts.emissiveFx !== false,
       spatial: this.opts.spatial,
@@ -1414,6 +1428,32 @@ export class City {
     return best;
   }
 
+  private addShopPractical(x: number, y: number, z: number, color: THREE.Color, flicker: boolean): void {
+    const key = `${Math.floor(x / 16)},${Math.floor(z / 16)}`;
+    const source = { position: new THREE.Vector3(x, y, z), color: color.clone(), flicker };
+    const existing = this.shopPracticals.get(key);
+    if (existing) existing.push(source);
+    else this.shopPracticals.set(key, [source]);
+  }
+
+  private findShopPractical(x: number, z: number): ShopPractical | undefined {
+    let best: ShopPractical | undefined;
+    let limit = 13 ** 2;
+    const cx = Math.floor(x / 16);
+    const cz = Math.floor(z / 16);
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        for (const source of this.shopPracticals.get(`${cx + dx},${cz + dz}`) ?? []) {
+          const distance = (source.position.x - x) ** 2 + (source.position.z - z) ** 2;
+          if (distance >= limit) continue;
+          best = source;
+          limit = distance;
+        }
+      }
+    }
+    return best;
+  }
+
   /** Assign the pooled point lights to the nearest working street lamps. */
   update(dt: number, px: number, pz: number, vx = 0, vz = 0): void {
     this.lightTimer -= dt;
@@ -1421,18 +1461,35 @@ export class City {
     this.flickerTime.value += dt;
     if (this.props) this.props.update(this.flickerTime.value);
     this.simReady?.update(dt, px, pz, vx, vz, this.flickerTime.value);
+    const slots = this.bakedLighting ? 2 : this.dynLights.length;
+    const shopLight = this.dynLights[slots - 1];
+    if (this.activeShop) {
+      const time = this.flickerTime.value;
+      const flicker = this.activeShop.flicker && Math.sin(time * 21) * Math.sin(time * 47) < -0.25;
+      shopLight.intensity = flicker ? 0.4 : 5.7;
+    }
     if (this.lightTimer > 0) return;
     this.lightTimer = 0.4;
 
-    const near = this.selectLamps(px, pz, this.bakedLighting ? 2 : this.dynLights.length, true);
+    this.activeShop = this.findShopPractical(px, pz);
+    const near = this.selectLamps(px, pz, slots - Number(Boolean(this.activeShop)), true);
     for (let i = 0; i < this.dynLights.length; i++) {
       const light = this.dynLights[i];
+      if (this.activeShop && light === shopLight) {
+        light.position.copy(this.activeShop.position);
+        light.color.copy(this.activeShop.color);
+        light.distance = 11;
+        light.intensity = 5.7;
+        continue;
+      }
       const sel = near[i];
       if (!sel) {
         light.intensity = 0;
         continue;
       }
       light.position.set(sel.x, 5.2, sel.z);
+      light.color.copy(this.sodium);
+      light.distance = 44;
       let intensity = 135;
       if (sel.flicker) {
         const f = Math.sin(this.flickerPhase * (0.7 + (sel.x % 1))) * Math.sin(this.flickerPhase * 2.3);

@@ -25,6 +25,7 @@ export interface PropsContext {
   roadProbe(x: number, z: number, excludeRoad: number): { d: number; hw: number } | null;
   addRectCollider(ring: number[][], minX: number, maxX: number, minZ: number, maxZ: number): void;
   roofSpots: { x: number; z: number; y: number }[];
+  addPractical(x: number, y: number, z: number, color: [number, number, number]): void;
   lamps: { x: number; z: number }[];
   emissiveFx: boolean;
   spatial?: boolean;
@@ -158,6 +159,7 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
             kiosSign.push({ x: kx, y: curbH, z: kz, rotY: yaw, s: 1 });
             kiosSignTint.push([c[0] * boost, c[1] * boost, c[2] * boost]);
             kiosGlow.push({ x: kx, y: curbH, z: kz, rotY: yaw, s: 1 });
+            ctx.addPractical(kx + inX * 0.75, curbH + 2.1, kz + inZ * 0.75, [c[0], c[1], c[2]]);
             // light pool on the sidewalk in front of the stall
             const pr = 1.7;
             pools.push({
@@ -202,22 +204,22 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
         }
       }
 
-      // curb litter
-      for (let d = 0; d < len; d += 5.5 + rand(r.i * 13 + d | 0) * 6) {
+      // Scatter on each curb, with short clusters of lighter debris and leaves.
+      for (let d = rand(r.i + i * 193) * 8; d < len; d += 9.5 + rand(r.i * 13 + d | 0) * 8) {
         const t = d / len;
-        const px = x0 + (x1 - x0) * t;
-        const pz = z0 + (z1 - z0) * t;
-        const probe = ctx.roadProbe(px, pz, r.i);
-        if (!probe || probe.d < probe.hw + 0.05 || probe.d > probe.hw + sidewalkW + 0.2) continue;
-        if (rand(r.i * 17 + d | 0) > 0.34) continue;
-        const ds = rand(r.i * 19 + (d * 7) | 0);
-        const side2 = rand(r.i * 23 + (d * 11) | 0) < 0.5 ? 1 : -1;
-        const lat = hw * (0.5 + rand(r.i * 29 + (d * 13) | 0) * 0.4);
-        const dxp = px - dz * lat * side2 + (rand(d | 0) - 0.5) * 0.6;
-        const dzp = pz + dx * lat * side2 + (rand((d * 3) | 0) - 0.5) * 0.6;
-        const kind = Math.floor(ds * 4) % 4;
+        const px = x0 + dx * t * len;
+        const pz = z0 + dz * t * len;
+        const seed = (r.i * 101 + i * 307 + d * 19) | 0;
+        const ds = rand(seed + 1);
+        const side2 = rand(seed + 2) < 0.5 ? 1 : -1;
+        const lat = hw + sidewalkW * (0.19 + rand(seed + 3) * 0.3);
+        const dxp = px - dz * lat * side2;
+        const dzp = pz + dx * lat * side2;
+        const probe = ctx.roadProbe(dxp, dzp, -1);
+        if (!probe || probe.d < probe.hw + 0.23 || probe.d > probe.hw + sidewalkW - 0.20) continue;
+        const kind = Math.floor(ds * 4);
         const tint = DEBRIS_TINTS[Math.floor(ds * 31) % DEBRIS_TINTS.length];
-        const y = probe.d < probe.hw + 0.05 ? 0.07 : curbH + 0.015;
+        const y = curbH + 0.012;
         if (kind === 0) {
           debris[0].push({ x: dxp, y: y + 0.035, z: dzp, rotY: ds * 6.28, rotZ: Math.PI / 2, s: 1 });
         } else if (kind === 1) {
@@ -225,7 +227,7 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
         } else if (kind === 2) {
           debris[2].push({ x: dxp, y: y + 0.01, z: dzp, rotY: ds * 6.28, s: 1 });
         } else {
-          debris[3].push({ x: dxp, y: y + 0.05, z: dzp, rotY: ds * 6.28, s: 0.8 + ds * 0.9 });
+          debris[3].push({ x: dxp, y, z: dzp, rotY: ds * 6.28, s: 0.75 + ds * 0.65 });
         }
         debrisTints[kind].push(tint);
       }
@@ -345,14 +347,14 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
           p.x + Math.cos(a0) * p.r, curbH + 0.02, p.z + Math.sin(a0) * p.r,
           p.x + Math.cos(a1) * p.r, curbH + 0.02, p.z + Math.sin(a1) * p.r,
         );
-        for (let q = 0; q < 3; q++) col.push(p.col[0], p.col[1], p.col[2]);
+        for (let q = 0; q < 3; q++) col.push(p.col[0] * Number(q === 0), p.col[1] * Number(q === 0), p.col[2] * Number(q === 0));
       }
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
     const mesh = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
-      vertexColors: true, transparent: true, opacity: 1,
+      vertexColors: true, transparent: true, opacity: 1, side: THREE.DoubleSide,
       blending: THREE.AdditiveBlending, depthWrite: false,
     }));
     mesh.renderOrder = 2;
@@ -364,16 +366,19 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
     const bottleGeo = new THREE.CylinderGeometry(0.035, 0.035, 0.17, 6);
     const canGeo = new THREE.CylinderGeometry(0.042, 0.042, 0.115, 7);
     const cardGeo = new THREE.BoxGeometry(0.34, 0.02, 0.27);
-    const crumpleGeo = new THREE.IcosahedronGeometry(0.07, 0);
+    const leaves = [[-0.11, -0.07], [0.04, -0.10], [0.09, 0.08], [-0.04, 0.13]].map(([x, z], i) =>
+      new THREE.IcosahedronGeometry(1, 0).scale(0.072, 0.006, 0.026).rotateY(i * 1.93).translate(x, 0, z));
+    const leavesGeo = mergeGeometries(leaves)!;
+    for (const part of leaves) part.dispose();
     const mats = [
       new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.35, metalness: 0.1 }),  // bottle: glossy
       new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.45, metalness: 0.6 }),  // can
       new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 }),                     // cardboard
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 }),                   // crumple
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 }),                   // leaf cluster
     ];
     for (let k = 0; k < 4; k++) {
       if (!debris[k].length) continue;
-      addInstances(instanced([bottleGeo, canGeo, cardGeo, crumpleGeo][k], mats[k], debris[k], debrisTints[k]));
+      addInstances(instanced([bottleGeo, canGeo, cardGeo, leavesGeo][k], mats[k], debris[k], debrisTints[k]));
     }
   }
 

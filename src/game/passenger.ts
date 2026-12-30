@@ -1,245 +1,210 @@
 import * as THREE from 'three';
 import { SSS_ANOMALY, SSS_NORMAL, applySkinSSS } from '../render/sss';
-import type { Rng } from '../rng';
+import { applyPassengerLighting } from '../render/passengerLighting';
+import type { ArchId } from '../types';
+import { type Rng, pick } from '../rng';
+import { faceDepth, hairSculpt, headSculpt, jacketSculpt, joinParts, oval, sculptNormal } from './passengerModel';
 
-export type PassengerLook =
-  | 'normal'
-  | 'faceless'
-  | 'silhouette'
-  | 'reversed'
-  | 'tall'
-  | 'subtle';
+export type PassengerLook = 'normal' | 'faceless' | 'silhouette' | 'reversed' | 'tall' | 'subtle';
 
-const SKINS = ['#c9a181', '#b98b66', '#d4a98c', '#a97757', '#e0b394', '#caa27e'];
-const HAIRS = ['#191512', '#2a1d12', '#0f0f10', '#3a2a18', '#4a3520', '#26221e'];
-const JACKETS = ['#2a3548', '#3a2f3e', '#24402f', '#463722', '#50321f', '#33383f', '#452030'];
-
-interface FaceOpts {
-  featureless?: boolean;
-  stare?: boolean;
-}
-
-/** Painted face: skin, hair fringe, brows, eyes, nose, mouth — human at a glance. */
-function makeFaceTexture(skin: string, hair: string, rng: Rng, opts: FaceOpts = {}): THREE.CanvasTexture {
-  const c = document.createElement('canvas');
-  c.width = 64;
-  c.height = 64;
-  const g = c.getContext('2d')!;
-  const jitter = (): number => Math.floor(rng() * 3) - 1;
-
-  // skin base with soft shading toward the chin
-  g.fillStyle = opts.featureless ? '#d8d2c4' : skin;
-  g.fillRect(0, 0, 64, 64);
-  g.fillStyle = 'rgba(0,0,0,0.10)';
-  g.fillRect(0, 44, 64, 20);
-  g.fillStyle = 'rgba(255,255,255,0.05)';
-  g.fillRect(0, 0, 64, 10);
-
-  // hair fringe + sideburns
-  g.fillStyle = hair;
-  g.fillRect(0, 0, 64, 9 + (Math.floor(rng() * 3)));
-  g.fillRect(0, 0, 4, 24 + jitter());
-  g.fillRect(60, 0, 4, 24 + jitter());
-
-  if (!opts.featureless) {
-    const eyeY = 27;
-    // brows
-    g.fillStyle = hair;
-    g.fillRect(13 + jitter(), eyeY - 8, 13, 3);
-    g.fillRect(38 + jitter(), eyeY - 8, 13, 3);
-    // sclera
-    g.fillStyle = '#efece2';
-    g.beginPath();
-    g.ellipse(20, eyeY, 5.4, 3.4, 0, 0, Math.PI * 2);
-    g.fill();
-    g.beginPath();
-    g.ellipse(44, eyeY, 5.4, 3.4, 0, 0, Math.PI * 2);
-    g.fill();
-    // pupils (stare = dead-centered)
-    g.fillStyle = '#191510';
-    const px = opts.stare ? 0 : jitter() * 1.5;
-    g.beginPath();
-    g.arc(20 + px, eyeY, 2.6, 0, Math.PI * 2);
-    g.fill();
-    g.beginPath();
-    g.arc(44 + px, eyeY, 2.6, 0, Math.PI * 2);
-    g.fill();
-    // nose shadow
-    g.fillStyle = 'rgba(0,0,0,0.16)';
-    g.fillRect(30, eyeY + 3, 5, 8);
-    g.fillStyle = 'rgba(255,255,255,0.10)';
-    g.fillRect(28, eyeY + 3, 2, 8);
-    // mouth
-    g.fillStyle = '#74403c';
-    g.fillRect(23 + jitter(), 46, 18, 3);
-    g.fillStyle = 'rgba(0,0,0,0.12)';
-    g.fillRect(23 + jitter(), 49, 18, 2);
-  } else {
-    // featureless: an almost-invisible nose shadow — smooth, wrong, blank
-    g.fillStyle = 'rgba(0,0,0,0.05)';
-    g.fillRect(29, 26, 6, 12);
+export function passengerLook(arch: ArchId | null): PassengerLook {
+  switch (arch) {
+    case 'faceless':
+    case 'silhouette':
+    case 'reversed':
+    case 'tall':
+    case 'subtle':
+      return arch;
+    default:
+      return 'normal';
   }
-
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.magFilter = THREE.LinearFilter;
-  return tex;
 }
 
-/** Low-poly human sitting on a motorcycle pillion: jacket, arms on knees, bent legs, painted face. */
+const SKINS = [0xc49a7d, 0xb78864, 0xd2a88a, 0x9f7053, 0xd8ac8c, 0xc49f7c];
+const HAIRS = [0x18141a, 0x2b211c, 0x14161a, 0x34251e, 0x3f3029, 0x292523];
+const JACKETS = [0x344353, 0x4c404a, 0x345247, 0x554733, 0x533a27, 0x434754, 0x543241];
+const HELMETS = [0x7e353d, 0x344d75, 0x394b3b, 0x50576b];
+const BASE_HEAD_Y = 1.58;
+
 export class PassengerRig {
   readonly group = new THREE.Group();
-  /** seat yaw offset (anomaly #3 sits facing BACKWARD) */
-  readonly yawOffset: number = 0;
-
-  private readonly head: THREE.Mesh;
-  private readonly torso: THREE.Mesh;
-  private readonly look: PassengerLook;
+  readonly yawOffset: number;
+  readonly skinColor: number;
+  readonly hairColor: number;
+  private readonly head = new THREE.Group();
+  private readonly headWidth: number;
+  private readonly torso = new THREE.Group();
   private readonly breathes: boolean;
-  private readonly baseHeadY: number;
+  private readonly materials: THREE.Material[] = [];
+  private readonly cameraLocal = new THREE.Vector3();
   private t = 0;
 
-  constructor(look: PassengerLook, rng: Rng) {
-    this.look = look;
-    this.breathes = !(look === 'faceless' || look === 'tall' || look === 'silhouette');
+  constructor(readonly look: PassengerLook, rng: Rng) {
+    const blank = look === 'faceless';
+    const silhouette = look === 'silhouette';
+    this.yawOffset = look === 'reversed' ? Math.PI : 0;
+    this.breathes = look !== 'faceless' && look !== 'tall' && look !== 'silhouette';
+    const chosenSkin = pick(rng, SKINS);
+    this.skinColor = blank ? 0xc6c0af : chosenSkin;
+    this.hairColor = pick(rng, HAIRS);
 
-    // shared palette from the SAME rng → twin orders get identical people
-    const skin = SKINS[Math.floor(rng() * SKINS.length) % SKINS.length];
-    const hair = HAIRS[Math.floor(rng() * HAIRS.length) % HAIRS.length];
-    const jacket = JACKETS[Math.floor(rng() * JACKETS.length) % JACKETS.length];
-    const pants = '#1d2330';
-
-    const sss = look === 'normal' ? SSS_NORMAL : SSS_ANOMALY;
-    const mat = (c: string): THREE.Material => new THREE.MeshStandardMaterial({ color: c, roughness: 0.88, metalness: 0.0 });
-    const skinMat = (c: string): THREE.MeshStandardMaterial => {
-      const sm = new THREE.MeshStandardMaterial({ color: c, roughness: 0.72, metalness: 0.0 });
-      applySkinSSS(sm, sss);
-      return sm;
+    const black = new THREE.MeshBasicMaterial({ color: 0x000000, fog: false });
+    this.materials.push(black);
+    const material = (config: THREE.MeshStandardMaterialParameters, skin = false): THREE.Material => {
+      if (silhouette) return black;
+      const mat = new THREE.MeshStandardMaterial(config);
+      if (skin) applySkinSSS(mat, look === 'normal' ? SSS_NORMAL : SSS_ANOMALY);
+      applyPassengerLighting(mat);
+      this.materials.push(mat);
+      return mat;
     };
-    const black = (): THREE.Material => new THREE.MeshBasicMaterial({ color: 0x000000, fog: false });
-    const m = look === 'silhouette' ? black : mat;
-
-    // face texture (front = −z side of the head box)
-    const faceOpts: FaceOpts = {
-      featureless: look === 'faceless',
-      stare: look === 'subtle',
+    const jacketColor = pick(rng, JACKETS);
+    const skin = material({ color: this.skinColor, roughness: blank ? 0.48 : 0.67, normalMap: sculptNormal(blank ? 'blank' : 'skin') }, true);
+    const hair = material({ color: this.hairColor, roughness: 0.67, normalMap: sculptNormal('hair') });
+    const fabric = sculptNormal('fabric');
+    const jacket = material({ color: blank ? 0x43434a : jacketColor, roughness: 0.91, normalMap: fabric });
+    const denim = material({ color: 0x242b36, roughness: 0.94, normalMap: fabric });
+    const trim = material({ color: 0x171c23, roughness: 0.82 });
+    const add = (parent: THREE.Group, mat: THREE.Material, ...parts: THREE.BufferGeometry[]): void => {
+      parent.add(new THREE.Mesh(parts.length === 1 ? parts[0] : joinParts(parts), mat));
     };
-    const faceTex = makeFaceTexture(skin, hair, rng, faceOpts);
-    const faceMat = new THREE.MeshBasicMaterial({ map: faceTex, color: 0xd8d8d8 });
 
-    // ---- torso: chest + belly + collar (jacket) ----
-    this.torso = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.36, 0.24), m(jacket));
-    this.torso.position.y = 1.2;
+    this.torso.position.set(0, 1.16, -0.02);
+    add(this.torso, jacket, jacketSculpt());
+    add(this.torso, trim,
+      new THREE.TorusGeometry(0.067, 0.015, 6, 16).rotateX(Math.PI / 2).scale(1.08, 0.9, 1).translate(0, 0.241, -0.003),
+      new THREE.TubeGeometry(new THREE.QuadraticBezierCurve3(
+        new THREE.Vector3(0, -0.165, -0.108),
+        new THREE.Vector3(0, 0.034, -0.154),
+        new THREE.Vector3(0, 0.244, -0.070),
+      ), 10, 0.004, 5, false),
+      new THREE.TubeGeometry(new THREE.QuadraticBezierCurve3(
+        new THREE.Vector3(-0.148, 0.062, -0.104),
+        new THREE.Vector3(-0.108, 0.053, -0.133),
+        new THREE.Vector3(-0.061, 0.049, -0.139),
+      ), 8, 0.0025, 5, false));
     this.group.add(this.torso);
-    const belly = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.16, 0.22), m(jacket));
-    belly.position.y = 0.96;
-    this.group.add(belly);
-    const collar = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.05, 0.2), m('#1a1e26'));
-    collar.position.y = 1.39;
-    this.group.add(collar);
-    // zipper line
-    const zipper = new THREE.Mesh(new THREE.BoxGeometry(0.015, 0.34, 0.008), m('#11141a'));
-    zipper.position.set(0, 1.18, -0.125);
-    this.group.add(zipper);
 
-    // ---- head: skin sides, hair top/back, painted face front (−z) ----
-    const headMats: THREE.Material[] = [
-      look === 'silhouette' ? m(skin) : skinMat(skin), // +x (right cheek)
-      look === 'silhouette' ? m(skin) : skinMat(skin), // −x
-      m(hair),            // +y hair
-      look === 'silhouette' ? m(skin) : skinMat(skin), // −y jaw
-      m(hair),            // +z back of head
-      look === 'silhouette' ? black() : faceMat, // −z FACE
-    ];
-    this.head = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.25, 0.22), headMats);
-    this.baseHeadY = 1.58;
-    this.head.position.y = this.baseHeadY;
+    this.head.position.y = BASE_HEAD_Y;
     this.group.add(this.head);
-    // neck
-    const neck = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 0.08), look === 'silhouette' ? m(skin) : skinMat(skin));
-    neck.position.y = 1.42;
-    this.group.add(neck);
-    // ears
-    for (const sx of [-0.105, 0.105]) {
-      const ear = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.06, 0.04), look === 'silhouette' ? m(skin) : skinMat(skin));
-      ear.position.set(sx, this.baseHeadY - 0.01, 0);
-      this.head.add(ear);
+    const headWidth = this.headWidth = 0.100 + rng() * 0.014;
+    add(this.head, skin, this.headGeometry(32));
+    this.head.children[0].name = 'passenger-face';
+    add(this.head, hair, hairSculpt(headWidth, (rng() - 0.5) * 0.36));
+
+    if (!blank && !silhouette) {
+      const eyeWhite = material({ color: 0xa8a19a, roughness: 0.32 });
+      const eyeDark = material({ color: 0x181615, roughness: 0.46 });
+      const lip = material({ color: new THREE.Color(this.skinColor).multiply(new THREE.Color(0xb5837e)), roughness: 0.67 });
+      const eyes: THREE.BufferGeometry[] = [];
+      const detail: THREE.BufferGeometry[] = [];
+      const lids: THREE.BufferGeometry[] = [];
+      for (const side of [-1, 1]) {
+        const x = side * headWidth * 0.42;
+        const y = 0.017;
+        const slant = side * -0.14;
+        const z = faceDepth(x, y, headWidth) - 0.0018;
+        const tilt = side * -0.40;
+        eyes.push(oval(0.0185, look === 'subtle' ? 0.0078 : 0.0064, 0.0068, 16)
+          .rotateZ(slant).rotateY(tilt).translate(x, y, z));
+        detail.push(
+          oval(0.0078, 0.007, 0.0035).translate(x - side * 0.001, y, z - 0.005),
+          oval(0.022, 0.0029, 0.004).rotateZ(slant).rotateY(tilt)
+            .translate(x, y + 0.017, faceDepth(x, y + 0.017, headWidth) - 0.0015),
+          oval(0.0042, 0.0016, 0.003).translate(side * 0.009, -0.033, faceDepth(side * 0.009, -0.033, headWidth)));
+        lids.push(new THREE.TubeGeometry(new THREE.QuadraticBezierCurve3(
+          new THREE.Vector3(x - 0.017, y, faceDepth(x - 0.017, y, headWidth) - 0.0018),
+          new THREE.Vector3(x, y + 0.014, z - 0.0055),
+          new THREE.Vector3(x + 0.017, y, faceDepth(x + 0.017, y, headWidth) - 0.0018),
+        ), 9, 0.0019, 5, false));
+      }
+      add(this.head, eyeWhite, ...eyes);
+      add(this.head, eyeDark, ...detail);
+      const mouthY = -0.059;
+      const mouthZ = faceDepth(0, mouthY, headWidth);
+      add(this.head, lip, ...lids,
+        oval(0.026, 0.0042, 0.0045, 16).translate(0, mouthY, mouthZ + 0.0007));
+      add(this.head, eyeDark, new THREE.TubeGeometry(new THREE.QuadraticBezierCurve3(
+        new THREE.Vector3(-0.023, mouthY + 0.001, faceDepth(-0.023, mouthY, headWidth)),
+        new THREE.Vector3(0, mouthY - 0.001, mouthZ - 0.007),
+        new THREE.Vector3(0.023, mouthY + 0.001, faceDepth(0.023, mouthY, headWidth)),
+      ), 12, 0.0009, 5, false));
     }
 
-    // helmet on some NORMAL passengers (anomalies never wear one)
     if (look === 'normal' && rng() < 0.5) {
-      const helmets = ['#8a2f2f', '#2f4f8a', '#274827', '#555f6e'];
-      const helmet = new THREE.Mesh(
-        new THREE.SphereGeometry(0.135, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.58),
-        m(helmets[Math.floor(rng() * helmets.length)]),
-      );
-      helmet.position.y = 0.045;
-      this.head.add(helmet);
+      const helmet = material({ color: pick(rng, HELMETS), roughness: 0.32, metalness: 0.14, normalMap: sculptNormal('helmet') });
+      add(this.head, helmet, new THREE.SphereGeometry(1, 24, 13, 0, Math.PI * 2, 0, 1.78).scale(0.128, 0.137, 0.13).translate(0, 0.023, 0.012));
+      add(this.head, trim, new THREE.TorusGeometry(0.124, 0.006, 6, 24).rotateX(Math.PI / 2).scale(1, 1, 1.04).translate(0, -0.004, 0.012));
     }
 
-    // ---- arms: shoulder → elbow → hand resting near the rider's hip ----
-    for (const sx of [-1, 1]) {
-      const upper = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.26, 0.11), m(jacket));
-      upper.position.set(sx * 0.22, 1.22, 0.02);
-      upper.rotation.x = -1.05;
-      this.group.add(upper);
-      const fore = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.22, 0.09), m(jacket));
-      fore.position.set(sx * 0.22, 1.08, 0.14);
-      fore.rotation.x = -0.35;
-      this.group.add(fore);
-      const hand = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.075, 0.07), look === 'silhouette' ? m(skin) : skinMat(skin));
-      hand.position.set(sx * 0.21, 0.94, 0.2);
-      this.group.add(hand);
+    const sleeves: THREE.BufferGeometry[] = [];
+    const legs: THREE.BufferGeometry[] = [];
+    const shoes: THREE.BufferGeometry[] = [];
+    const hands = [oval(0.046, 0.075, 0.045).translate(0, 1.424, 0)];
+    for (const side of [-1, 1]) {
+      sleeves.push(
+        oval(0.061, 0.155, 0.064).rotateZ(side * 0.18).rotateX(-0.74).translate(side * 0.205, 1.196, 0.028),
+        oval(0.050, 0.133, 0.051).rotateX(-0.55).translate(side * 0.225, 1.044, 0.158));
+      hands.push(
+        oval(0.038, 0.051, 0.033).rotateX(-0.46).translate(side * 0.215, 0.943, 0.224),
+        oval(0.016, 0.029, 0.017).rotateZ(side * 0.28).translate(side * 0.185, 0.952, 0.224));
+      legs.push(
+        oval(0.086, 0.224, 0.086).rotateX(-1.18).translate(side * 0.122, 0.766, 0.14),
+        oval(0.069, 0.200, 0.072).rotateX(-0.20).translate(side * 0.13, 0.429, 0.30));
+      shoes.push(oval(0.070, 0.057, 0.127).translate(side * 0.13, 0.195, 0.349));
     }
+    add(this.group, jacket, ...sleeves);
+    add(this.group, skin, ...hands);
+    add(this.group, denim, ...legs);
+    add(this.group, trim, ...shoes);
 
-    // ---- legs: thigh forward, shin down, shoes ----
-    for (const sx of [-1, 1]) {
-      const thigh = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.4, 0.17), m(pants));
-      thigh.position.set(sx * 0.12, 0.76, 0.14);
-      thigh.rotation.x = -1.3;
-      this.group.add(thigh);
-      const shin = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.36, 0.14), m(pants));
-      shin.position.set(sx * 0.12, 0.42, 0.3);
-      shin.rotation.x = -0.3;
-      this.group.add(shin);
-      const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.08, 0.22), m('#14161a'));
-      shoe.position.set(sx * 0.12, 0.14, 0.4);
-      this.group.add(shoe);
-    }
-
-    // ---- look-specific tweaks ----
-    if (look === 'reversed') this.yawOffset = Math.PI;
     if (look === 'tall') {
-      this.group.scale.set(0.92, 1.3, 0.92); // elongated, pressed toward the sky
-      this.head.rotation.x = 0.18; // hunched forward
+      this.group.scale.set(0.92, 1.24, 0.92);
+      this.head.rotation.x = 0.18;
     }
-    if (look === 'subtle') this.head.rotation.z = 0.14; // slightly wrong tilt
-    if (look === 'faceless') {
-      // pale, desaturated presence
-      this.torso.material = Array.isArray(this.torso.material)
-        ? this.torso.material
-        : new THREE.MeshLambertMaterial({ color: 0x3a3d45 });
-    }
+    if (look === 'subtle') this.head.rotation.z = 0.14;
     this.group.visible = false;
   }
 
-  /**
-   * seated = parented logically behind the bike; escalate drives the creepy lean,
-   * faceTracking turns the head toward the camera (anomalies only).
-   * Humans breathe. Faceless/Tall/Silhouette never do — that stillness is the tell.
-   */
+  portrait(): { group: THREE.Group; release(): void } {
+    const portrait = this.group.clone();
+    portrait.visible = true;
+    portrait.position.set(0, 0, 0);
+    portrait.rotation.set(0, this.yawOffset, 0);
+    portrait.traverse((part) => part.layers.set(0));
+    const face = portrait.getObjectByName('passenger-face') as THREE.Mesh;
+    const sculpt = this.headGeometry(112, true);
+    face.geometry = sculpt;
+    return { group: portrait, release: () => sculpt.dispose() };
+  }
+
+  private headGeometry(segments: number, dense = false): THREE.BufferGeometry {
+    const width = this.headWidth;
+    return joinParts([
+      headSculpt(this.look === 'faceless', width, segments, dense),
+      oval(0.021, 0.035, 0.019).rotateZ(-0.18).translate(-width + 0.003, -0.011, 0.005),
+      oval(0.021, 0.035, 0.019).rotateZ(0.18).translate(width - 0.003, -0.011, 0.005),
+    ]);
+  }
+
+  dispose(): void {
+    this.group.removeFromParent();
+    this.group.traverse((object) => {
+      if (object instanceof THREE.Mesh) object.geometry.dispose();
+    });
+    for (const material of this.materials) material.dispose();
+  }
+
   update(dt: number, escalate: number, camWorld: THREE.Vector3, faceTracking: boolean): void {
     this.t += dt;
     if (this.breathes) {
       this.torso.scale.y = 1 + Math.sin(this.t * 2.3) * 0.025;
-      this.head.position.y = this.baseHeadY + Math.sin(this.t * 2.3 + 0.5) * 0.008;
+      this.head.position.y = BASE_HEAD_Y + Math.sin(this.t * 2.3 + 0.5) * 0.008;
     }
-    // lean toward the driver as tension rises
     this.torso.position.z = -0.02 - escalate * 0.16;
     this.torso.rotation.x = escalate * 0.25;
     if (this.look === 'faceless') {
-      const s = 1 + escalate * 0.25;
-      this.head.scale.set(s, s, s);
+      this.head.scale.setScalar(1 + escalate * 0.25);
       if (faceTracking) {
         this.head.lookAt(camWorld);
         this.head.rotateY(Math.PI);
@@ -248,17 +213,10 @@ export class PassengerRig {
     if (this.look === 'subtle') {
       this.head.rotation.z = 0.14 + escalate * 0.2;
       if (faceTracking) {
-        // subtle turns only its eyes... approximated by the whole head, slowly
-        const targetYaw = Math.atan2(camWorld.x - this.headWorldX(), camWorld.z - this.headWorldZ());
-        this.head.rotation.y += (targetYaw * 0.15 - this.head.rotation.y) * Math.min(1, dt * 0.8);
+        this.group.worldToLocal(this.cameraLocal.copy(camWorld));
+        const yaw = Math.atan2(-this.cameraLocal.x, -this.cameraLocal.z);
+        this.head.rotation.y += (yaw * 0.15 - this.head.rotation.y) * Math.min(1, dt * 0.8);
       }
     }
-  }
-
-  private headWorldX(): number {
-    return this.group.position.x;
-  }
-  private headWorldZ(): number {
-    return this.group.position.z;
   }
 }

@@ -1,3 +1,5 @@
+import { createScarePortrait } from './ui/jumpscare';
+import { updatePassengerLighting } from './render/passengerLighting';
 import * as THREE from 'three';
 import { NIGHT_COUNT, PLAYER } from './constants';
 import { mulberry32 } from './rng';
@@ -38,7 +40,8 @@ function saveBest(score: number): void {
 async function boot(): Promise<void> {
   const params = new URLSearchParams(location.search);
   const benchmark = params.has('benchmark');
-  const seed = benchmark ? 499125 : undefined;
+  const debugSeed = params.get('seed');
+  const seed = benchmark ? 499125 : debugSeed !== null && Number.isInteger(Number(debugSeed)) ? Number(debugSeed) : undefined;
   let performancePreset = (params.get('quality') ?? localStorage.getItem(GRAPHICS_KEY)) === 'performance';
   const pixelRatio = () => Math.min(window.devicePixelRatio, performancePreset ? 1 : 1.75) * (performancePreset ? 0.82 : 1);
   let state: 'title' | 'playing' | 'paused' | 'ended' = 'title';
@@ -77,7 +80,7 @@ async function boot(): Promise<void> {
   // IBL is cut to a whisper (&moonfull restores the old brighter night).
   const sky = new SkyEnvironment(renderer, scene);
   const MOONFULL = params.has('moonfull'); // dev helper: pre-trim moon ambient (A/B)
-  scene.environmentIntensity = MOONFULL ? 0.5 : 0.10;
+  scene.environmentIntensity = MOONFULL ? 0.5 : 0.17;
   scene.add(new THREE.HemisphereLight(0x2e3c5c, 0x12100c, MOONFULL ? 0.4 : 0.10));
 
   // moonlight — the shadow-casting key light, aligned with the sky's moon
@@ -162,6 +165,7 @@ async function boot(): Promise<void> {
   const ambient = new Ambient(scene, audio, seed === undefined ? Math.random : mulberry32(seed));
   let night = new NightController({
     scene, city, graph, bike, hud, phone, audio, ambient, spawn,
+    scarePortrait: createScarePortrait(renderer),
     forceArch: (params.get('anom') as ArchId | null) || null,
   });
 
@@ -216,7 +220,9 @@ async function boot(): Promise<void> {
       moonlight.shadow.mapSize.setScalar(moonShadowSize);
     }
     puddles.setPerformance(performancePreset);
-    post.setSize(window.innerWidth, window.innerHeight, performancePreset);
+    particles.setPerformance(performancePreset);
+    post.motionBlur.samples = performancePreset ? 3 : 5;
+    post.setSize(window.innerWidth, window.innerHeight);
     city.setBakedLighting(performancePreset && !params.has('nobake'));
   }
 
@@ -302,7 +308,9 @@ async function boot(): Promise<void> {
   }
   const AUTOTEST = params.has('autotest'); // accept first order + teleport to pickup
   const LOOK = params.has('look'); // force looking back at the passenger
-  const WANT_ANOM = params.get('anom'); // autotest rejects normals until this archetype appears
+  const WANT_ANOM = params.get('anom'); // autotest selects this exact archetype
+  const SCARE_PREVIEW = AUTOTEST && params.has('scarepreview');
+  const FINAL_PREVIEW = AUTOTEST && params.has('finalride');
   if (params.has('highcam')) {
     bike.camHeightOverride = 18;
     bike.camPitchOverride = -1.1;
@@ -346,6 +354,7 @@ async function boot(): Promise<void> {
     }),
   });
   let frame = 0;
+  const shadowOrigin = new THREE.Vector3(Infinity, 0, 0);
 
   const frameStep = (rawDt: number, clamp = true): void => {
     const frameStart = benchmark ? performance.now() : 0;
@@ -375,12 +384,15 @@ async function boot(): Promise<void> {
       if (AUTOTEST || benchmark) {
         const o = night.debugOrder;
         if (night.debugPhase === 'popup') {
-          if (WANT_ANOM && o && o.kind === 'normal') night.debugReject();
+          if (o && !o.final && (FINAL_PREVIEW || (WANT_ANOM && o.arch !== WANT_ANOM))) night.debugReject();
           else night.debugAccept();
         }
         else if (o && (night.debugPhase === 'toPickup' || night.debugPhase === 'boarding')) {
           bike.pos.x = o.pickup.x;
           bike.pos.z = o.pickup.z;
+        } else if (SCARE_PREVIEW && o?.kind === 'anom' && night.debugPhase === 'delivery') {
+          bike.pos.x = o.dest.x;
+          bike.pos.z = o.dest.z;
         }
       }
       if (benchmarkDrive && benchmarkTotals.frames < 280 && night.debugPhase === 'delivery') {
@@ -419,8 +431,10 @@ async function boot(): Promise<void> {
     moonlight.target.position.set(Math.round(bike.pos.x / 4) * 4, 0, Math.round(bike.pos.z / 4) * 4);
 
     const time = post.elapsed;
-    lampGlow.update(city.nearbyLamps(bike.pos.x, bike.pos.z), time);
-    particles.update(time, camera.position);
+    const lamps = city.nearbyLamps(bike.pos.x, bike.pos.z);
+    lampGlow.update(lamps, time);
+    updatePassengerLighting(bike.pos.x, bike.pos.z, lamps, sky.moonDir, time);
+    particles.update(dt, time, camera.position, bike.pos, headBeam.mesh, night.fogBoost01);
     const renderFrame = frame++;
     if (!NO_PUD) puddles.update(camera, time, renderFrame, performancePreset ? 4 : 2);
 
@@ -431,9 +445,14 @@ async function boot(): Promise<void> {
     post.motionBlur.prune(trackedMotionRoots);
     post.motionBlur.strength = state === 'playing' ? Math.min(1, Math.abs(bike.speed) / PLAYER.maxSpeed) : 0;
 
-    renderer.shadowMap.needsUpdate = true;
+    // Stagger shadow refreshes with the two reflection passes on Performance.
+    // Update immediately after a teleport or shadow map resize.
+    const shadowFrame = !performancePreset || renderFrame % 2 === 1;
+    const refreshShadows = shadowFrame || moonlight.shadow.map === null || shadowOrigin.distanceToSquared(bike.pos) > 36;
+    renderer.shadowMap.needsUpdate = refreshShadows;
+    if (refreshShadows) shadowOrigin.copy(bike.pos);
     if (PLAIN) renderer.render(scene, camera);
-    else post.render(dt, { fogBoost: night.fogBoost01, fogDensity: 0.0034 });
+    else post.render(dt, { fogBoost: night.fogBoost01, fogDensity: 0.0034, lamps });
 
     // The two reflection passes land on different frames to avoid GPU spikes.
     const mirrorFrame = performancePreset ? renderFrame % 4 === 2 : renderFrame % 2 === 1;

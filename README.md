@@ -11,18 +11,18 @@ Game horor keputusan + berkendara berbasis web (**Three.js + TypeScript + Vite**
 
 Pipeline HDR malam hari: skybox HDRI prosedural → render PBR (trotoar, displacement jalan, instanced props) → per-object motion blur → volumetric fog → HDR bloom → ACES tone mapping → FXAA → grade VHS.
 
-**Kemurnian cahaya:** satu-satunya sumber cahaya adalah lampu jalan, lampu motor (headlight + beam volumetrik + taillight), dan lampu bangunan yang menyala (jendela HDR, neon warung, kios, shop sign — semuanya melempar light pool). **Pengecualian satu-satunya:** lampu sorot tripod di kluster perbaikan jalan (prop SimReady, `&noemissive` mematikannya) — sumber cahaya ke-4 yang sadar-didesain. Bulan tetap objek langit tapi IBL-nya dipangkas sangat redup (`&moonfull` mengembalikan malam lama yang lebih terang untuk A/B).
+**Pencahayaan malam:** lampu jalan, lampu motor, neon, kios, dan floodlight SimReady menerangi permukaan di dekatnya. Lampu neon dan kios terdekat berbagi slot point light dengan lampu jalan. Penumpang memakai three-point lighting dari arah lampu jalan dan langit, ditambah pantulan IBL HDR. Model PBR memakai detail normal hasil bake dari sculpt prosedural, dan jumpscare mengambil potret dari sculpt wajah yang lebih padat.
 
 | Modul | Isi |
 |---|---|
-| `sky.ts` | Skybox HDRI: equirect HDR prosedural (bulan, bintang, dom cahaya kota, awan) + PMREM → image-based lighting untuk semua material PBR |
+| `sky.ts` | Skybox HDRI: equirect HDR prosedural (bulan, bintang, awan, siluet atap, dan perbukitan dengan day-for-night relighting) + PMREM → image-based lighting untuk semua material PBR |
 | `textures.ts` | PBR prosedural: albedo/roughness/normal map aspal, beton, fasad, **genteng**, + micro-detail layer & helper `applyDetailLayer` |
 | `displace.ts` | **Displacement jalan** di vertex shader: bumps + lobang (normal dihitung analitik), boost "jalan bernapas" saat event anomali |
 | `post.ts` | EffectComposer HalfFloat: RenderPass → MotionBlur → VolumetricFog → UnrealBloom → OutputPass (ACES) → FXAA |
 | `motionblur.ts` | Per-object motion blur: ghost hierarchy motor & penumpang diinterpolasi antar frame, ter-occlude terhadap scene depth |
-| `volumetric.ts` | Fog volumetrik screen-space (integrasi tinggi analitik + in-scatter bulan, terhubung ke event mid-ride) + kerucut cahaya lampu jalan + **beam headlight volumetrik** |
+| `volumetric.ts` | Fog volumetrik memakai depth dari HDR scene pass (integrasi tinggi analitik + in-scatter bulan dan lampu jalan, terhubung ke event mid-ride) + kerucut cahaya lampu jalan + **beam headlight volumetrik** |
 | `puddles.ts` | Planar reflections: satu mirror camera (oblique ke lantai y=0) dibagi ke semua genangan, ripple + fresnel |
-| `particles.ts` | GPU particles: abu melayang + bara kunang, seluruh animasi di vertex shader, wrap mengikuti kamera |
+| `particles.ts` | Partikel GPU untuk abu dan bara yang bereaksi terhadap sorot lampu, ditambah simulasi jejak debu motor di ruang dunia |
 | `vhs.ts` | Rasa pita VHS: grain analog, scanline, chroma bleed, tape wobble, grade kuning sodium + vignette CRT (grade di-mask ke dunia; langit tetap dingin) |
 | `sss.ts` | **Subsurface scattering kulit penumpang** (translucency murah berbasis wrap-lighting, dipakai headlight): halus untuk penumpang normal, *terlalu* tembus-cahaya/waxy untuk anomali |
 
@@ -50,7 +50,7 @@ pnpm screenshot   # headless screenshot via CDP (butuh google-chrome)
 ## Benchmark Night 1
 
 Preset **Performance** tersedia di layar judul dan menu jeda. Preset menurunkan resolusi render,
-jarak pandang, serta biaya genangan, spion, dan depth fog. Cahaya lampu jalan statis memakai bake,
+jarak pandang, serta biaya genangan, spion, bayangan, motion blur, dan partikel. Cahaya lampu jalan statis memakai bake,
 sementara lampu yang berkedip dan lampu motor tetap dinamis.
 
 ```bash
@@ -99,7 +99,10 @@ URL params (untuk pengujian headless / screenshot):
 | Param | Efek |
 |---|---|
 | `?skipmenu` | langsung masuk malam tanpa judul/interlude |
-| `&autotest` | auto-terima order pertama + teleport ke titik jemput |
+| `&autotest` | auto-terima order pertama dan teleport ke titik jemput. Jika digabung dengan `&anom`, cari arketipe itu |
+| `&seed=499125` | reproduksi susunan order dan tampilan karakter |
+| `&scarepreview` | dengan `&autotest`, langsung antar anomali ke tujuan untuk memeriksa visual jumpscare |
+| `&finalride` | dengan `&autotest&night=5`, lompat ke pesanan terakhir |
 | `&anom=faceless` | paksa arketipe masuk dek (`faceless`, `deadchat`, `creepydest`, `goldfare`) |
 | `&look` | kamera selalu menoleh ke belakang |
 | `&highcam` | kamera drone untuk inspeksi dunia |

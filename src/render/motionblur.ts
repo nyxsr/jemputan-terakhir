@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import { Pass } from 'three/examples/jsm/postprocessing/Pass.js';
 
-const SAMPLES = 7;
 const SNAP_DIST = 8; // teleports don't smear
 
 interface GhostRig {
@@ -65,6 +64,7 @@ function buildGhost(source: THREE.Object3D): { node: THREE.Object3D; mats: THREE
  * correctly against scene depth.
  */
 export class MotionBlurPass extends Pass {
+  samples = 5;
   strength = 0; // 0..1, set each frame from bike speed
   private readonly ghostScene = new THREE.Scene();
   private readonly rigs = new Map<THREE.Object3D, GhostRig>();
@@ -146,13 +146,13 @@ export class MotionBlurPass extends Pass {
     renderer.setRenderTarget(readBuffer);
     renderer.autoClear = false;
 
-    const opacity = 0.085 * strength;
-    for (let i = 0; i < SAMPLES; i++) {
-      const t = (i + 0.5) / SAMPLES;
+    const opacity = (0.30 / this.samples) * strength;
+    for (let i = 0; i < this.samples; i++) {
+      const t = (i + 0.5) / this.samples;
       let visible = false;
       for (const rig of this.rigs.values()) {
         if (!rig.source.visible) continue;
-        if (!rig.hasLag) continue;
+        if (!rig.hasLag || !rig.source.layers.test(this.camera.layers)) continue;
         rig.root.visible = true;
         visible = true;
         // interpolate the rig between its lagged and current world transform

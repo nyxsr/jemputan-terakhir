@@ -2,7 +2,6 @@ import * as THREE from 'three';
 import { Pass } from 'three/examples/jsm/postprocessing/Pass.js';
 
 const VHS_FRAG = /* glsl */ `
-#include <packing>
 uniform sampler2D tDiffuse;
 uniform sampler2D tDepth;
 uniform float uTime;
@@ -35,8 +34,8 @@ void main() {
 
   // sky pixels (never depth-rendered) keep their cold night color;
   // the sodium grade belongs to the lamp-lit world only
-  float depth = unpackRGBAToDepth(texture2D(tDepth, vUv));
-  float world = 1.0 - step(depth, 0.0005);
+  float depth = texture2D(tDepth, vUv).r;
+  float world = 1.0 - step(0.999999, depth);
 
   // warm sodium grade: tint + amber shadow lift + soft S-curve
   vec3 graded = col * uTint;
@@ -54,7 +53,7 @@ void main() {
   col += g * uGrain * (1.15 - 0.6 * lum);
 
   // CRT vignette
-  float vig = smoothstep(1.3, 0.42, length(d) * 1.45);
+  float vig = (1.0 - smoothstep(0.42, 1.3, length(d) * 1.45));
   col *= mix(1.0, vig, uVignette);
 
   gl_FragColor = vec4(col, 1.0);
@@ -72,7 +71,7 @@ void main() {
 /**
  * VHS tape look, applied after tone mapping (LDR): chroma bleed, scanlines,
  * animated grain, tape wobble, warm sodium grade and a CRT vignette.
- * The color grade is masked by the fog pass's packed depth so the night sky
+ * The color grade is masked by the scene depth so the night sky
  * (moon + stars only) keeps its cold color.
  */
 export class VHSPass extends Pass {

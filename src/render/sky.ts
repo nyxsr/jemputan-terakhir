@@ -48,7 +48,7 @@ void main() {
   vec3 col = mix(vec3(0.050, 0.070, 0.115), vec3(0.0055, 0.0095, 0.026), pow(up, 0.5));
   // faint neutral airglow at the horizon (atmosfer, bukan polusi kota)
   col += vec3(0.020, 0.028, 0.048) * pow(1.0 - up, 3.5) * 0.5;
-  if (h < 0.0) col = mix(col, vec3(0.018, 0.021, 0.028), smoothstep(0.0, -0.15, h));
+  if (h < 0.0) col = mix(col, vec3(0.018, 0.021, 0.028), 1.0 - smoothstep(-0.15, 0.0, h));
 
   // stars (static; baked into the map)
   vec3 sp = dir * 173.0;
@@ -58,7 +58,7 @@ void main() {
     vec3 f = fract(sp) - 0.5;
     vec3 jp = vec3(hash13(cell + 1.1), hash13(cell + 2.2), hash13(cell + 3.3)) - 0.5;
     float d = length(f - jp * 0.7);
-    float star = smoothstep(0.16, 0.0, d);
+    float star = (1.0 - smoothstep(0.0, 0.16, d));
     float mag = 0.35 + hash13(cell + 4.4) * 1.7;
     col += vec3(0.72, 0.80, 1.0) * star * mag * smoothstep(0.015, 0.2, h);
   }
@@ -87,6 +87,29 @@ void main() {
     col = mix(col, cc, cl * smoothstep(0.01, 0.16, h) * 0.9);
   }
 
+  // Distant basin ridges beyond the OSM set. The source is diffuse daylight
+  // terrain color; reduce exposure and shift the chroma before adding haze.
+  vec2 bearing = dir.xz / max(length(dir.xz), 0.001);
+  float ridgeFar = 0.025 + fbm(bearing * 4.0 + 8.5) * 0.085;
+  float ridgeNear = 0.012 + fbm(bearing * 8.0 - 6.2) * 0.050;
+  float terrain = fbm(bearing * 22.0 + h * vec2(46.0, -37.0));
+  vec3 daylight = mix(vec3(0.24, 0.33, 0.18), vec3(0.56, 0.51, 0.37), terrain);
+  float luma = dot(daylight, vec3(0.2126, 0.7152, 0.0722));
+  vec3 nightTerrain = mix(vec3(luma), daylight, 0.23) * vec3(0.025, 0.042, 0.072);
+  vec3 horizonHaze = vec3(0.061, 0.069, 0.095);
+  col = mix(col, mix(nightTerrain, horizonHaze, 0.47), 1.0 - smoothstep(ridgeFar - 0.004, ridgeFar + 0.004, h));
+  col = mix(col, mix(nightTerrain, horizonHaze, 0.22), 1.0 - smoothstep(ridgeNear - 0.003, ridgeNear + 0.003, h));
+
+  // Low roof silhouettes and scattered lit windows at the base of the hills.
+  float block = floor(vUv.x * 365.0);
+  float roof = 0.004 + 0.019 * pow(hash21(vec2(block, 85.0)), 1.9);
+  float roofMask = smoothstep(0.10, 0.19, fract(vUv.x * 365.0)) * (1.0 - smoothstep(0.78, 0.90, fract(vUv.x * 365.0)));
+  col = mix(col, nightTerrain * 0.72, roofMask * (1.0 - smoothstep(roof, roof + 0.003, h)));
+  vec2 windowGrid = vec2(vUv.x * 730.0, h * 260.0);
+  float windowCell = hash21(floor(windowGrid) + 17.0);
+  vec2 pane = abs(fract(windowGrid) - 0.5);
+  float lit = step(0.81, windowCell) * step(pane.x, 0.23) * step(pane.y, 0.27);
+  col += vec3(0.13, 0.068, 0.026) * lit * roofMask * step(0.001, h) * step(h, roof - 0.005);
   gl_FragColor = vec4(col, 1.0);
 }
 `;
@@ -142,7 +165,7 @@ export class SkyEnvironment {
     const pmrem = new THREE.PMREMGenerator(renderer);
     const env = pmrem.fromEquirectangular(tex);
     scene.environment = env.texture;
-    scene.environmentIntensity = 0.42;
+
     pmrem.dispose();
   }
 

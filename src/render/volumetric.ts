@@ -9,7 +9,6 @@ export interface LampInfo {
 }
 
 const FOG_FRAG = /* glsl */ `
-#include <packing>
 uniform sampler2D tDiffuse;
 uniform sampler2D tDepth;
 uniform mat4 uInvProjView;
@@ -22,6 +21,7 @@ uniform float uDensity;
 uniform float uHeightFalloff;
 uniform float uBoost;
 uniform float uDebug;
+uniform vec4 uPracticalFog[2];
 varying vec2 vUv;
 
 float hash21(vec2 p) {
@@ -52,12 +52,12 @@ float fbm(vec2 p) {
 
 void main() {
   vec4 src = texture2D(tDiffuse, vUv);
-  float depth = unpackRGBAToDepth(texture2D(tDepth, vUv));
+  float depth = texture2D(tDepth, vUv).r;
   if (uDebug > 2.5 && uDebug < 3.5) { gl_FragColor = vec4(vec3(depth), 1.0); return; }
-  // 0 = sky (never depth-rendered), 1 = far plane — both pass through
-  if (depth >= 0.9999 || depth <= 0.0005) { gl_FragColor = src; return; }
-  if (uDebug > 1.5) { gl_FragColor = vec4(vec3(depth), 1.0); return; }
-  if (uDebug > 0.5) { gl_FragColor = vec4(src.rgb, 1.0); return; }
+  // Sky leaves the depth buffer at its clear value.
+  if (depth >= 0.999999) { gl_FragColor = src; return; }
+  if (uDebug > 1.5 && uDebug < 2.5) { gl_FragColor = vec4(vec3(depth), 1.0); return; }
+  if (uDebug > 0.5 && uDebug < 1.5) { gl_FragColor = vec4(src.rgb, 1.0); return; }
   vec4 w = uInvProjView * vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
   vec3 wp = w.xyz / w.w;
   vec3 to = wp - uCamPos;
@@ -82,7 +82,23 @@ void main() {
   // moonlight in-scatter through the mist
   float insc = pow(max(dot(rd, uMoonDir), 0.0), 7.0);
   vec3 fogCol = uFogColor + uMoonTint * insc * 0.7;
-  gl_FragColor = vec4(mix(src.rgb, fogCol, fog), src.a);
+  vec3 localScatter = vec3(0.0);
+  for (int i = 0; i < 2; i++) {
+    vec4 lamp = uPracticalFog[i];
+    if (lamp.w <= 0.0) continue;
+    vec3 offset = lamp.xyz - uCamPos;
+    float along = dot(offset, rd);
+    float radialSq = max(dot(offset, offset) - along * along, 0.0);
+    if (radialSq >= 36.0) continue;
+    float halfChord = sqrt(36.0 - radialSq);
+    float entry = clamp(along - halfChord, 0.0, dist);
+    float exit = clamp(along + halfChord, 0.0, dist);
+    if (exit <= entry) continue;
+    float beam = (exit - entry) * (1.0 - clamp(radialSq / 36.0, 0.0, 1.0));
+    float patchDensity = 0.55 + 0.45 * vnoise((uCamPos + rd * ((entry + exit) * 0.5)).xz * 0.32 + uTime * 0.09);
+    localScatter += vec3(0.095, 0.047, 0.014) * lamp.w * beam * patchDensity * (0.12 + uBoost * 0.06);
+  }
+  gl_FragColor = vec4(mix(src.rgb, fogCol, fog) + localScatter, src.a);
 }
 `;
 
@@ -103,11 +119,10 @@ export class VolumetricFogPass extends Pass {
   private readonly mat: THREE.ShaderMaterial;
   private readonly fsScene = new THREE.Scene();
   private readonly fsCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-  private readonly depthRT: THREE.WebGLRenderTarget;
-  private readonly depthMat: THREE.MeshDepthMaterial;
+  private readonly practicals = [new THREE.Vector4(), new THREE.Vector4()];
   readonly uniforms: Record<string, THREE.IUniform>;
 
-  constructor(private readonly scene: THREE.Scene) {
+  constructor() {
     super();
     this.needsSwap = true;
     this.uniforms = {
@@ -123,6 +138,7 @@ export class VolumetricFogPass extends Pass {
       uHeightFalloff: { value: 0.09 },
       uBoost: { value: 0 },
       uDebug: { value: 0 },
+      uPracticalFog: { value: this.practicals },
     };
     this.mat = new THREE.ShaderMaterial({
       vertexShader: QUAD_VERT,
@@ -132,21 +148,17 @@ export class VolumetricFogPass extends Pass {
       depthWrite: false,
     });
     this.fsScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.mat));
-    // dedicated depth prepass (RGBA-packed) — avoids composer depthTexture pitfalls
-    this.depthRT = new THREE.WebGLRenderTarget(1, 1, {
-      depthBuffer: false,
-      stencilBuffer: false,
-    });
-    this.depthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
   }
 
-  setSize(w: number, h: number): void {
-    this.depthRT.setSize(w, h);
-  }
-
-  /** packed-depth texture of the last prepass (sky pixels decode to 0) */
-  get depthTexture(): THREE.Texture {
-    return this.depthRT.texture;
+  setPracticals(lamps: LampInfo[], time: number): void {
+    let slot = 0;
+    for (const lamp of lamps) {
+      if (!lamp.on) continue;
+      const flicker = lamp.flicker ? Math.sin(time * 21 + lamp.x) * Math.sin(time * 47 + lamp.z) : 1;
+      this.practicals[slot++].set(lamp.x, 3.2, lamp.z, flicker > -0.25 ? 1 : 0.08);
+      if (slot === this.practicals.length) return;
+    }
+    while (slot < this.practicals.length) this.practicals[slot++].w = 0;
   }
 
   update(camera: THREE.PerspectiveCamera, time: number, boost: number, density: number): void {
@@ -170,18 +182,7 @@ export class VolumetricFogPass extends Pass {
     const prevRT = renderer.getRenderTarget();
     const prevAutoClear = renderer.autoClear;
 
-    // 1) depth prepass: whole scene as packed depth
-    if (this.camera) {
-      const prevOverride = this.scene.overrideMaterial;
-      this.scene.overrideMaterial = this.depthMat;
-      renderer.setRenderTarget(this.depthRT);
-      renderer.autoClear = true;
-      renderer.render(this.scene, this.camera);
-      this.scene.overrideMaterial = prevOverride;
-      this.uniforms.tDepth.value = this.depthRT.texture;
-    }
-
-    // 2) fog composite into the write buffer
+    this.uniforms.tDepth.value = readBuffer.depthTexture;
     renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
     renderer.autoClear = false;
     renderer.render(this.fsScene, this.fsCam);
@@ -189,11 +190,6 @@ export class VolumetricFogPass extends Pass {
     renderer.autoClear = prevAutoClear;
   }
 
-  camera: THREE.PerspectiveCamera | null = null;
-
-  setCamera(camera: THREE.PerspectiveCamera): void {
-    this.camera = camera;
-  }
 }
 
 const CONE_VERT = /* glsl */ `

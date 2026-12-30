@@ -6,7 +6,7 @@ import { PRESET_REPLIES, type ChatStep } from './chatScripts';
 import type { Ambient } from './ambient';
 import { Wallet } from './economy';
 import { generateNight, quotaMet, type OrderPlan } from './orders';
-import { PassengerRig, type PassengerLook } from './passenger';
+import { PassengerRig, passengerLook } from './passenger';
 import { randInt, mulberry32, type Rng } from '../rng';
 import type { Bike } from '../player/bike';
 import type { Hud } from '../ui/hud';
@@ -42,6 +42,7 @@ export interface NightDeps {
   audio: AudioSynth;
   ambient: Ambient;
   spawn: Vec2;
+  scarePortrait: (rig: PassengerRig, twin?: PassengerRig) => HTMLCanvasElement;
   /** dev: force a specific anomaly archetype into the night deck */
   forceArch?: ArchId | null;
 }
@@ -58,7 +59,7 @@ export class NightController {
   }
 
   get debugState(): string {
-    return `idx=${this.idx} plans=${this.plans.length} phaseT=${this.phaseT.toFixed(2)} popupT=${this.popupT.toFixed(2)} clock=${this.clockMin.toFixed(1)} frames=${this.frames} dtSum=${this.dtSum.toFixed(2)}`;
+    return `idx=${this.idx} plans=${this.plans.length} arch=${this.current()?.def.arch ?? 'normal'} phaseT=${this.phaseT.toFixed(2)} popupT=${this.popupT.toFixed(2)} clock=${this.clockMin.toFixed(1)} frames=${this.frames} dtSum=${this.dtSum.toFixed(2)}`;
   }
 
   /** dev helpers for headless screenshots */
@@ -66,13 +67,14 @@ export class NightController {
     this.acceptOrder();
   }
 
-  get debugOrder(): { pickup: Vec2; dest: Vec2; kind: OrderKind } | null {
+  get debugOrder(): { pickup: Vec2; dest: Vec2; kind: OrderKind; arch: ArchId | null; final: boolean } | null {
     const p = this.current();
-    return p ? { pickup: p.def.pickup, dest: p.def.dest, kind: p.def.kind } : null;
+    return p ? { pickup: p.def.pickup, dest: p.def.dest, kind: p.def.kind, arch: p.def.arch, final: p.def.final === true } : null;
   }
 
   debugReject(): void {
     this.rejectOrder();
+    if (this.phase === 'resolved') this.phaseT = 0;
   }
 
   private dtSum = 0;
@@ -318,9 +320,11 @@ export class NightController {
   private async scareSequence(): Promise<void> {
     this.phase = 'scared';
     this.d.phone.close();
-    await playJumpscare(this.d.audio);
-    this.wallet.scare();
+    const portrait = this.rig ? this.d.scarePortrait(this.rig, this.rig2 ?? undefined) : undefined;
     this.cleanupPassenger();
+    await playJumpscare(this.d.audio, portrait);
+    if (this.phase !== 'scared') return;
+    this.wallet.scare();
     this.d.audio.droneSet(0);
     this.showNotice('Tanganmu gemetar. Uang tidak dibayar oleh hal seperti itu.');
     if (this.wallet.lives <= 0) {
@@ -331,11 +335,11 @@ export class NightController {
   }
 
   // ---------- passenger helpers ----------
-  private seatWorld(sideOff = 0): Vec2 {
+  private seatWorld(sideOff = 0, distance = 0.75): Vec2 {
     const yaw = this.d.bike.yaw;
     return {
-      x: this.d.bike.pos.x + Math.sin(yaw) * 0.75 + Math.cos(yaw) * sideOff,
-      z: this.d.bike.pos.z + Math.cos(yaw) * 0.75 - Math.sin(yaw) * sideOff,
+      x: this.d.bike.pos.x + Math.sin(yaw) * distance + Math.cos(yaw) * sideOff,
+      z: this.d.bike.pos.z + Math.cos(yaw) * distance - Math.sin(yaw) * sideOff,
     };
   }
 
@@ -355,15 +359,9 @@ export class NightController {
   private startBoarding(): void {
     const plan = this.current();
     if (!plan) return;
-    const lookMap: Partial<Record<ArchId, PassengerLook>> = {
-      faceless: 'faceless',
-      reversed: 'reversed',
-      tall: 'tall',
-      silhouette: 'silhouette',
-      subtle: 'subtle',
-    };
-    const look = (plan.def.arch && lookMap[plan.def.arch]) || 'normal';
-    this.rig = new PassengerRig(look, this.rng);
+    const look = passengerLook(plan.def.arch);
+    const appearanceSeed = Math.floor(this.rng() * 0x100000000);
+    this.rig = new PassengerRig(look, mulberry32(appearanceSeed));
     this.rig.group.position.set(plan.def.pickup.x, 0, plan.def.pickup.z);
     this.rig.group.visible = true;
     this.d.scene.add(this.rig.group);
@@ -373,7 +371,7 @@ export class NightController {
     if (plan.def.arch === 'noreflection') this.rig.group.traverse((o) => o.layers.set(2));
     // #8 Ganda: penumpang kedua menyusul ke kursi
     if (plan.def.arch === 'twin') {
-      this.rig2 = new PassengerRig('normal', this.rng);
+      this.rig2 = new PassengerRig(look, mulberry32(appearanceSeed));
       this.rig2.group.position.set(plan.def.pickup.x + 0.3, 0, plan.def.pickup.z);
       this.rig2.group.visible = true;
       this.d.scene.add(this.rig2.group);
@@ -387,20 +385,8 @@ export class NightController {
   }
 
   private cleanupPassenger(): void {
-    const disposeRig = (rig: PassengerRig | null): void => {
-      if (!rig) return;
-      rig.group.traverse((o) => {
-        if (o instanceof THREE.Mesh) {
-          o.geometry.dispose();
-          const m = o.material;
-          if (Array.isArray(m)) m.forEach((x) => x.dispose());
-          else m.dispose();
-        }
-      });
-      this.d.scene.remove(rig.group);
-    };
-    disposeRig(this.rig);
-    disposeRig(this.rig2);
+    this.rig?.dispose();
+    this.rig2?.dispose();
     this.rig = null;
     this.rig2 = null;
     this.stare = 0;
@@ -527,8 +513,8 @@ export class NightController {
         this.stepChat(dt);
         if (this.rig) {
           this.boardingT = Math.min(1, this.boardingT + dt / 1.5);
-          const seat = this.seatWorld();
-          const seat2 = this.seatWorld(0.16);
+          const seat = this.seatWorld(0, this.rig.look === 'tall' ? 0.86 : 0.75);
+          const seat2 = this.seatWorld(0.24, 0.89);
           const t = this.boardingT;
           this.rig.group.position.set(
             this.boardingFrom.x + (seat.x - this.boardingFrom.x) * t,
@@ -571,11 +557,11 @@ export class NightController {
         }
         if (plan && this.rig) {
           // seat follows the bike
-          const seat = this.seatWorld();
+          const seat = this.seatWorld(0, this.rig.look === 'tall' ? 0.86 : 0.75);
           this.rig.group.position.set(seat.x, bike.pos.y, seat.z);
           this.rig.group.rotation.y = bike.yaw + this.rig.yawOffset;
           if (this.rig2) {
-            const seat2 = this.seatWorld(0.16);
+            const seat2 = this.seatWorld(0.24, 0.89);
             this.rig2.group.position.set(seat2.x, bike.pos.y, seat2.z);
             this.rig2.group.rotation.y = bike.yaw + this.rig2.yawOffset;
           }
@@ -625,7 +611,7 @@ export class NightController {
       case 'dismounting': {
         this.phaseT -= dt;
         const seatD = this.seatWorld();
-        const seatD2 = this.seatWorld(0.16);
+        const seatD2 = this.seatWorld(0.24, 0.89);
         if (this.rig) {
           const yaw = bike.yaw;
           const t = 1 - Math.max(0, this.phaseT / 1.1);
@@ -646,14 +632,13 @@ export class NightController {
         }
         if (this.phaseT <= 0) {
           const wasAnom = plan ? plan.def.kind === 'anom' : false;
-          this.cleanupPassenger();
-          if (wasAnom && plan?.def.final) {
-            // twist malam 5: mengantar penumpang terakhir sampai selesai = ending
-            this.finishNight(true);
-          } else if (wasAnom) {
+          if (wasAnom && !plan?.def.final) {
             void this.scareSequence();
           } else {
-            this.toResolved();
+            this.cleanupPassenger();
+            // Mengantar penumpang terakhir Malam 5 memicu ending.
+            if (wasAnom) this.finishNight(true);
+            else this.toResolved();
           }
         }
         break;
