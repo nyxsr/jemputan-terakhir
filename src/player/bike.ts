@@ -19,6 +19,8 @@ export class Bike {
   private readonly mirrorCam: THREE.PerspectiveCamera;
   private readonly mirrorRT: THREE.WebGLRenderTarget;
   private readonly headlight: THREE.SpotLight;
+  private readonly taillightMat: THREE.MeshBasicMaterial;
+  private readonly taillightGlow: THREE.PointLight;
   private readonly phoneScreenMat: THREE.MeshBasicMaterial;
   private readonly phoneScreenCanvas: HTMLCanvasElement;
   private readonly phoneScreenTex: THREE.CanvasTexture;
@@ -39,11 +41,25 @@ export class Bike {
     this.yaw = yaw;
 
     // headlight (mounted in the front cowl)
-    this.headlight = new THREE.SpotLight(0xf8f3e0, 90, 90, 0.46, 0.55, 1.0);
+    this.headlight = new THREE.SpotLight(0xf8f3e0, 150, 95, 0.5, 0.6, 1.35);
     this.headlight.position.set(0, 0.98, -0.9);
     this.headlight.target.position.set(0, 0.3, -16);
+    this.headlight.castShadow = true;
+    this.headlight.shadow.mapSize.set(1024, 1024);
+    this.headlight.shadow.camera.near = 0.5;
+    this.headlight.shadow.camera.far = 60;
+    this.headlight.shadow.bias = -0.0004;
     this.group.add(this.headlight);
     this.group.add(this.headlight.target);
+
+    // taillight: HDR red (feeds bloom), brightens + casts faint red light on braking
+    this.taillightMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.7, 0.12, 0.09) });
+    const taillight = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.09, 0.04), this.taillightMat);
+    taillight.position.set(0, 0.78, 0.72);
+    this.group.add(taillight);
+    this.taillightGlow = new THREE.PointLight(0xff2814, 0.55, 3.2, 2.0);
+    this.taillightGlow.position.set(0, 0.7, 0.9);
+    this.group.add(this.taillightGlow);
 
     // rearview mirrors (two small quads sharing one render target)
     this.mirrorRT = new THREE.WebGLRenderTarget(256, 128, { depthBuffer: true });
@@ -60,6 +76,7 @@ export class Bike {
 
     this.mirrorCam = new THREE.PerspectiveCamera(60, aspect, 0.2, 160);
     this.mirrorCam.rotation.order = 'YXZ';
+    this.mirrorCam.layers.enable(1); // mirrorshade anomaly lives on layer 1
   }
 
   get mirrorCamera(): THREE.PerspectiveCamera {
@@ -157,6 +174,13 @@ export class Bike {
     this.phoneLit += (this.phoneLitTarget - this.phoneLit) * Math.min(1, dt * 4);
     this.phoneScreenMat.color.setScalar(0.5 + 0.5 * this.phoneLit + 0.05 * Math.sin(this.bobPhase * 2.2));
     this.speedoDraw?.(Math.abs(this.speed) * 3.6);
+    if (braking) {
+      this.taillightMat.color.setRGB(3.4, 0.34, 0.26);
+      this.taillightGlow.intensity = 2.4;
+    } else {
+      this.taillightMat.color.setRGB(1.7, 0.12, 0.09);
+      this.taillightGlow.intensity = 0.55;
+    }
     this.group.position.copy(this.pos);
     this.group.rotation.y = this.yaw;
     return hit;

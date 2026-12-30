@@ -123,6 +123,19 @@ export class NightController {
     return this.fogBoostV * 0.0024;
   }
 
+  /** normalized 0..1 fog boost for the volumetric fog pass */
+  get fogBoost01(): number {
+    return this.fogBoostV;
+  }
+
+  /** passenger rigs currently in the scene (for motion-blur tracking) */
+  get passengerRoots(): THREE.Object3D[] {
+    const roots: THREE.Object3D[] = [];
+    if (this.rig) roots.push(this.rig.group);
+    if (this.rig2) roots.push(this.rig2.group);
+    return roots;
+  }
+
   private readonly beacon: THREE.Group;
   private readonly beaconRing: THREE.Mesh;
   private readonly beaconColumn: THREE.Mesh;

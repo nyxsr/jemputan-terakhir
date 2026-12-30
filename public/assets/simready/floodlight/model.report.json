@@ -1,0 +1,23 @@
+{
+  "meshes": 14,
+  "tris": 60022,
+  "textures": [
+    "t_metal_aluminiumClean_a01_tile_nor.png",
+    "t_metal_aluminiumClean_a01_tile_orm.png",
+    "t_metal_paintedRough_white_a01_tile_nor.png",
+    "t_metal_paintedRough_white_a01_tile_orm.png",
+    "t_plastic_glossy_white_a01_tile_alb.png",
+    "t_plastic_glossy_white_a01_tile_nor.png",
+    "t_plastic_glossy_white_a01_tile_orm.png",
+    "t_plastic_orange_a01_tile_alb.png",
+    "t_plastic_orange_a01_tile_nor.png",
+    "t_plastic_orange_a01_tile_orm.png",
+    "t_plastic_rough_black_a01_tile_alb.png",
+    "t_plastic_rough_black_a01_tile_nor.png",
+    "t_plastic_rough_black_a01_tile_orm.png"
+  ],
+  "skipped_instancers": 0,
+  "source": "sm_lighting_taskLight_tripodFlood_a01_01.usd",
+  "decimated": 11,
+  "glb_bytes": 2739664
+}

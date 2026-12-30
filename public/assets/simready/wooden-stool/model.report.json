@@ -1,0 +1,13 @@
+{
+  "meshes": 1,
+  "tris": 12000,
+  "textures": [
+    "t_stool_wooden_old_b01_alb.png",
+    "t_stool_wooden_old_b01_nor.png",
+    "t_stool_wooden_old_b01_orm.png"
+  ],
+  "skipped_instancers": 0,
+  "source": "sm_furniture_stool_woodenOld_b01_01.usda",
+  "decimated": 1,
+  "glb_bytes": 784996
+}

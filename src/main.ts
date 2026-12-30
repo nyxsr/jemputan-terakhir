@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { NIGHT_COUNT } from './constants';
+import { NIGHT_COUNT, PLAYER } from './constants';
 import { AudioSynth } from './audio/synth';
 import { Ambient } from './game/ambient';
 import { NightController, type NightResult } from './game/night';
@@ -13,6 +13,13 @@ import { City } from './world/city';
 import { loadCityData } from './world/cityData';
 import { buildGraph, snapNode } from './world/graph';
 import { MiniMap } from './world/minimap';
+import { SkyEnvironment } from './render/sky';
+import { PostFX } from './render/post';
+import { PuddleReflections } from './render/puddles';
+import { GPUParticles } from './render/particles';
+import { HeadlightBeam, LampGlowPool, VolumetricFogPass } from './render/volumetric';
+import { sssUniforms } from './render/sss';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 
 const BEST_KEY = 'jemputan-terakhir-best';
 
@@ -44,23 +51,64 @@ async function boot(): Promise<void> {
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.2;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   document.getElementById('app')!.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x05060a);
-  scene.fog = new THREE.FogExp2(0x05060a, 0.0042);
-  scene.add(new THREE.HemisphereLight(0x46587c, 0x10131a, 2.6));
-  const moonlight = new THREE.DirectionalLight(0x55688f, 1.2);
-  moonlight.position.set(-200, 300, -150);
-  scene.add(moonlight);
+  // fog is darkness with sodium dust in it — never brighter than the lamps
+  scene.fog = new THREE.FogExp2(0x0e0a07, 0.0023);
 
-  const city = new City(data);
+  // Light purity: the only scene light sources are street lamps, the bike's
+  // lamps, and lit building windows/signs. The moon stays a sky object but its
+  // IBL is cut to a whisper (&moonfull restores the old brighter night).
+  const sky = new SkyEnvironment(renderer, scene);
+  const MOONFULL = params.has('moonfull'); // dev helper: pre-trim moon ambient (A/B)
+  scene.environmentIntensity = MOONFULL ? 0.5 : 0.10;
+  scene.add(new THREE.HemisphereLight(0x2e3c5c, 0x12100c, MOONFULL ? 0.4 : 0.10));
+
+  // moonlight — the shadow-casting key light, aligned with the sky's moon
+  const moonlight = new THREE.DirectionalLight(0xaebfe0, MOONFULL ? 2.1 : 0.75);
+  moonlight.position.copy(sky.moonDir).multiplyScalar(320);
+  moonlight.castShadow = true;
+  moonlight.shadow.mapSize.set(2048, 2048);
+  moonlight.shadow.camera.left = -95;
+  moonlight.shadow.camera.right = 95;
+  moonlight.shadow.camera.top = 95;
+  moonlight.shadow.camera.bottom = -95;
+  moonlight.shadow.camera.near = 20;
+  moonlight.shadow.camera.far = 700;
+  moonlight.shadow.bias = -0.0003;
+  moonlight.shadow.normalBias = 0.9;
+  moonlight.shadow.radius = 4;
+  scene.add(moonlight);
+  scene.add(moonlight.target);
+
+  const city = new City(data, {
+    sidewalks: !params.has('nosidewalk'),
+    props: !params.has('noinst'),
+    displacement: !params.has('nodisp'),
+    emissiveFx: !params.has('noemissive'),
+    simready: !params.has('nosim'), // &nosim: tanpa prop NVIDIA SimReady
+    nodyn: params.has('nodyn'),     // &nodyn: tanpa fisika massa (prop statis)
+    onSimKnock: (i01) => audio.knock(i01),
+  });
   scene.add(city.group);
   const graph = buildGraph(data.roads);
 
   const spawnSnap = snapNode(graph, 0, 0, 150) ?? 0;
   const spawnNode = graph.nodes[spawnSnap];
   const spawn = { x: spawnNode.x, z: spawnNode.z };
+  const tp = params.get('tp'); // dev helper: &tp=x,z — teleport spawn (inspeksi dunia)
+  if (tp) {
+    const [tx, tz] = tp.split(',').map(Number);
+    if (Number.isFinite(tx) && Number.isFinite(tz)) {
+      spawn.x = tx;
+      spawn.z = tz;
+    }
+  }
 
   const bike = new Bike(spawn.x, spawn.z, 0, window.innerWidth / window.innerHeight);
   scene.add(bike.group);
@@ -68,6 +116,27 @@ async function boot(): Promise<void> {
   const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 1400);
   camera.rotation.order = 'YXZ';
   camera.layers.enable(2); // layer penumpang Refleksi Hilang (hanya kamera utama)
+  camera.layers.enable(4); // layer genangan (planar reflections)
+
+  // HDR post pipeline: render → per-object motion blur → volumetric fog → bloom → ACES
+  const post = new PostFX(renderer, scene, camera);
+  post.fogUniforms.uFogColor.value.setRGB(0.026, 0.020, 0.013);
+  post.fogUniforms.uMoonTint.value.multiplyScalar(0.55);
+  const puddles = new PuddleReflections(scene, renderer, data.roads);
+  const particles = new GPUParticles(scene);
+  const lampGlow = new LampGlowPool(scene, 10);
+  const headBeam = new HeadlightBeam(scene);
+  if (params.has('nobeam')) headBeam.setVisible(false);
+  post.motionBlur.track(bike.group);
+  // dev helpers: bisect the post pipeline (?plain | ?nofog | ?nobloom | ?noblur | ?nopud)
+  const PLAIN = params.has('plain');
+  if (params.has('nofog')) post.composer.passes.find((p) => p instanceof VolumetricFogPass)!.enabled = false;
+  if (params.has('nobloom')) post.composer.passes.find((p) => p instanceof UnrealBloomPass)!.enabled = false;
+  if (params.has('noblur')) post.motionBlur.enabled = false;
+  if (params.has('novhs')) post.vhsPass.enabled = false;
+  const NO_PUD = params.has('nopud');
+  const FOG_DEBUG = Number(params.get('fogdebug') ?? 0); // 1 = show src, 2 = show depth
+  post.fogUniforms.uDebug.value = FOG_DEBUG;
 
   const miniMap = new MiniMap(city.bounds, data.roads);
   phone.attachMap(miniMap);
@@ -130,6 +199,7 @@ async function boot(): Promise<void> {
     audio.unlock();
     phone.open();
     bike.reset(spawn.x, spawn.z, 0);
+    city.resetSimReady(); // kerucut/kardus/karung kembali ke tempat semula
     state = 'playing';
     if (withInterlude) {
       screens.showInterlude(INTERLUDES[currentNight] ?? INTERLUDES[1], () => {
@@ -195,6 +265,9 @@ async function boot(): Promise<void> {
   if (params.has('debug')) {
     document.getElementById('debug')!.classList.remove('hidden');
   }
+  if (params.has('drive')) {
+    input.force('KeyW'); // dev helper: throttle stuck on (headless screenshots)
+  }
 
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight;
@@ -202,6 +275,7 @@ async function boot(): Promise<void> {
     bike.mirrorCamera.aspect = camera.aspect;
     bike.mirrorCamera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);
+    post.setSize(window.innerWidth, window.innerHeight);
   });
 
   window.addEventListener('keydown', (e) => {
@@ -214,6 +288,7 @@ async function boot(): Promise<void> {
   let mirrorTick = 0;
   let debugTimer = 0;
   let fps = 60;
+  let frame = 0;
 
   const frameStep = (rawDt: number, clamp = true): void => {
     const dt = clamp ? Math.min(0.05, rawDt) : rawDt;
@@ -263,13 +338,38 @@ async function boot(): Promise<void> {
       bike.setPhoneLit(false);
     }
 
-    city.update(dt, bike.pos.x, bike.pos.z);
+    city.update(
+      dt, bike.pos.x, bike.pos.z,
+      -Math.sin(bike.yaw) * bike.speed, -Math.cos(bike.yaw) * bike.speed, // velocity utk knock prop
+    );
+    // road "breathing" follows the same mid-ride event signal as the fog
+    city.setDisplacementBoost(params.has('nodisp') ? 0 : night.fogBoost01, post.elapsed);
+    headBeam.sync(bike.group, post.elapsed);
+    // SSS light = the headlight (updated once; every skin material reads it)
+    bike.group.updateMatrixWorld();
+    sssUniforms.uSSSLightPos.value.set(0, 0.98, -0.9).applyMatrix4(bike.group.matrixWorld);
 
     const pose = bike.cameraPose();
     camera.position.copy(pose.pos);
     camera.rotation.set(pose.pitch, pose.yaw, pose.roll);
 
-    renderer.render(scene, camera);
+    // moonlight shadow frustum follows the rider (snapped to reduce shimmer)
+    moonlight.position.copy(bike.pos).addScaledVector(sky.moonDir, 320);
+    moonlight.target.position.set(Math.round(bike.pos.x / 4) * 4, 0, Math.round(bike.pos.z / 4) * 4);
+
+    const time = post.elapsed;
+    lampGlow.update(city.nearbyLamps(bike.pos.x, bike.pos.z), time);
+    particles.update(time, camera.position);
+    if (!NO_PUD) puddles.update(camera, time, frame++);
+
+    // per-object motion blur: bike + any mounted passenger
+    const active = new Set<THREE.Object3D>([bike.group, ...night.passengerRoots]);
+    for (const root of active) post.motionBlur.track(root);
+    post.motionBlur.prune(active);
+    post.motionBlur.strength = state === 'playing' ? Math.min(1, Math.abs(bike.speed) / PLAYER.maxSpeed) : 0;
+
+    if (PLAIN) renderer.render(scene, camera);
+    else post.render(dt, { fogBoost: night.fogBoost01, fogDensity: 0.0034 });
 
     // rearview mirror pass (skip while paused/title to save GPU)
     if (state === 'playing') {

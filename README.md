@@ -7,6 +7,25 @@ Game horor keputusan + berkendara berbasis web (**Three.js + TypeScript + Vite**
 ![Malam di Bandung](.screenshots/night_street.png)
 ![Anomali di kursi belakang](.screenshots/anomaly_lookback.png)
 
+## Rendering (src/render/)
+
+Pipeline HDR malam hari: skybox HDRI prosedural → render PBR (trotoar, displacement jalan, instanced props) → per-object motion blur → volumetric fog → HDR bloom → ACES tone mapping → FXAA → grade VHS.
+
+**Kemurnian cahaya:** satu-satunya sumber cahaya adalah lampu jalan, lampu motor (headlight + beam volumetrik + taillight), dan lampu bangunan yang menyala (jendela HDR, neon warung, kios, shop sign — semuanya melempar light pool). **Pengecualian satu-satunya:** lampu sorot tripod di kluster perbaikan jalan (prop SimReady, `&noemissive` mematikannya) — sumber cahaya ke-4 yang sadar-didesain. Bulan tetap objek langit tapi IBL-nya dipangkas sangat redup (`&moonfull` mengembalikan malam lama yang lebih terang untuk A/B).
+
+| Modul | Isi |
+|---|---|
+| `sky.ts` | Skybox HDRI: equirect HDR prosedural (bulan, bintang, dom cahaya kota, awan) + PMREM → image-based lighting untuk semua material PBR |
+| `textures.ts` | PBR prosedural: albedo/roughness/normal map aspal, beton, fasad, **genteng**, + micro-detail layer & helper `applyDetailLayer` |
+| `displace.ts` | **Displacement jalan** di vertex shader: bumps + lobang (normal dihitung analitik), boost "jalan bernapas" saat event anomali |
+| `post.ts` | EffectComposer HalfFloat: RenderPass → MotionBlur → VolumetricFog → UnrealBloom → OutputPass (ACES) → FXAA |
+| `motionblur.ts` | Per-object motion blur: ghost hierarchy motor & penumpang diinterpolasi antar frame, ter-occlude terhadap scene depth |
+| `volumetric.ts` | Fog volumetrik screen-space (integrasi tinggi analitik + in-scatter bulan, terhubung ke event mid-ride) + kerucut cahaya lampu jalan + **beam headlight volumetrik** |
+| `puddles.ts` | Planar reflections: satu mirror camera (oblique ke lantai y=0) dibagi ke semua genangan, ripple + fresnel |
+| `particles.ts` | GPU particles: abu melayang + bara kunang, seluruh animasi di vertex shader, wrap mengikuti kamera |
+| `vhs.ts` | Rasa pita VHS: grain analog, scanline, chroma bleed, tape wobble, grade kuning sodium + vignette CRT (grade di-mask ke dunia; langit tetap dingin) |
+| `sss.ts` | **Subsurface scattering kulit penumpang** (translucency murah berbasis wrap-lighting, dipakai headlight): halus untuk penumpang normal, *terlalu* tembus-cahaya/waxy untuk anomali |
+
 ## Menjalankan
 
 ```bash
@@ -61,16 +80,31 @@ URL params (untuk pengujian headless / screenshot):
 | `&anom=faceless` | paksa arketipe masuk dek (`faceless`, `deadchat`, `creepydest`, `goldfare`) |
 | `&look` | kamera selalu menoleh ke belakang |
 | `&highcam` | kamera drone untuk inspeksi dunia |
+| `&tp=x,z` | teleport titik spawn ke koordinat dunia (inspeksi) |
 | `&debug` | overlay debug (fps, fase game, posisi) |
+| `&drive` | gas terkunci (uji motion blur / screenshot headless) |
+| `&plain` | render maju tanpa post-processing (bisect) |
+| `&nofog` / `&nobloom` / `&noblur` / `&nopud` | matikan satu efek (bisect) |
+| `&fogdebug=1..5` | inspeksi pass fog (1 = warna, 2 = depth, 3 = raw depth, 4 = faktor fog, 5 = jarak rekonstruksi /100) |
+| `&novhs` | matikan pass VHS (grain/scanline/grade) |
+| `&nosidewalk` | hapus trotoar & collision curb |
+| `&noinst` | hapus props instanced (pohon, sampah, kios, piring satelit) |
+| `&nosim` | hapus prop NVIDIA SimReady (kerucut, kardus, karung, motor parkir, floodlight) |
+| `&nodyn` | matikan fisika massa prop SimReady (kerucut/kardus/karung jadi statis) |
+| `&nodisp` | matikan displacement jalan |
+| `&noemissive` | matikan flicker jendela/neon & sign kios menyala |
+| `&nobeam` | matikan beam headlight volumetrik |
+| `&moonfull` | kembalikan ambient bulan lama (A/B pencahayaan) |
 
 Struktur ringkas:
 
 ```
 scripts/fetch-osm.mjs     # Overpass API → public/data/city.json (jalan + gedung, meter lokal)
 scripts/mock-city.mjs     # grid sintetis untuk dev tanpa jaringan
-scripts/screenshot.mjs    # CDP: chrome headless + real-time wait + Page.captureScreenshot
-src/world/                # road graph + A*, city builder (ekstrusi gedung OSM), minimap
+scripts/screenshot.mjs    # CDP: chrome headless + real-time wait + Page.captureScreenshot (+ console capture)
+src/world/                # road graph + A*, city builder (fasad berjendela PBR, lampu HDR, trotoar + curb collision, kios, detail atap & ruko dari ekstrusi gedung OSM), **props.ts** (InstancedMesh: pohon + sway angin, sampah pinggir jalan, kios/warung, piring satelit & bambu atap), **simready.ts** (prop asli NVIDIA SimReady→GLB: kluster perbaikan jalan — kerucut+kardus+karung yang bisa *ketabrak* punya massa, pallet/bangku/karung beras/drum/motor parkir statis berkollider, floodlight tripod = sumber cahaya ke-4), minimap
 src/game/                 # night controller, order/anomali, chat, ekonomi, penumpang, ambient
+src/render/               # HDRI sky, PBR textures + micro-detail + genteng, displacement jalan, motion blur, volumetric fog + beam headlight, SSS kulit, planar reflections, GPU particles, post pipeline ACES
 src/ui/                   # HUD, ponsel ojol, layar, jumpscare prosedural
 src/audio/synth.ts        # seluruh audio disintesis WebAudio (tanpa file audio)
 ```
@@ -78,6 +112,13 @@ src/audio/synth.ts        # seluruh audio disintesis WebAudio (tanpa file audio)
 ## Kredit
 
 - Data peta: © **OpenStreetMap** contributors (Overpass API) — snapshot area Alun-Alun–Braga–Dipatiukur, Bandung.
+- Prop jalan: **NVIDIA SimReady Assets** ([huggingface.co/datasets/nvidia/simready-assets](https://huggingface.co/datasets/nvidia/simready-assets)), lisensi **CC-BY-4.0** — dikonversi OpenUSD→GLB oleh `scripts/fetch-simready.mjs` (usd-core + Pillow via uv); per-aset `LICENSE.txt` ikut di-commit di `public/assets/simready/<name>/`.
+
+### Regenerasi aset SimReady
+
+```bash
+pnpm fetch-simready   # unduh 9 aset terpilih + konversi GLB (butuh internet + uv)
+```
 
 ## Roadmap (Malam 2–5)
 

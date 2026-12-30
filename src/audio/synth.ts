@@ -141,6 +141,37 @@ export class AudioSynth {
     src.stop(t + 0.3);
   }
 
+  /** ketabrak prop ringan (kerucut/kardus/karung): thump plastik + scrape singkat */
+  knock(intensity01 = 0.5): void {
+    if (!this.ctx || !this.master || !this.noiseBuffer) return;
+    const t = this.ctx.currentTime;
+    const amp = 0.10 + 0.18 * Math.min(1, Math.max(0, intensity01));
+    // thump rendah
+    const osc = this.ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(160 + Math.random() * 60, t);
+    osc.frequency.exponentialRampToValueAtTime(70, t + 0.12);
+    const og = this.ctx.createGain();
+    og.gain.setValueAtTime(amp * 1.4, t);
+    og.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+    osc.connect(og).connect(this.master);
+    osc.start(t);
+    osc.stop(t + 0.16);
+    // scrape kerplak
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'bandpass';
+    f.frequency.value = 700 + Math.random() * 500;
+    f.Q.value = 1.4;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(amp, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+    src.connect(f).connect(g).connect(this.master);
+    src.start(t, Math.random());
+    src.stop(t + 0.22);
+  }
+
   droneSet(level: number): void {
     if (!this.ctx || !this.droneGain) return;
     this.droneGain.gain.setTargetAtTime(Math.max(0, Math.min(1, level)) * 0.14, this.ctx.currentTime, 0.4);

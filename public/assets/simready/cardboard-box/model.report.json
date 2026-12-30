@@ -1,0 +1,12 @@
+{
+  "meshes": 1,
+  "tris": 2932,
+  "textures": [
+    "T_CorrugatedBoxes_A2_Tile_Albedo.png",
+    "T_CorrugatedBoxes_A2_Tile_Normal.png",
+    "T_CorrugatedBoxes_A2_Tile_ORM.png"
+  ],
+  "skipped_instancers": 0,
+  "source": "sm_box_cardboard_open_a01_01.usd",
+  "glb_bytes": 122724
+}

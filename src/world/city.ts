@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { BuildingData, CityData } from '../types';
+import { applyDetailLayer, makeAsphalt, makeConcrete, makeDetailTexture, makeFacadeNormal, makeRoofTiles } from '../render/textures';
+import { applyRoadDisplacement, type RoadDisplacement } from '../render/displace';
+import { buildProps, type PropsContext } from './props';
+import { buildSimReady, type SimReadyWorld } from './simready';
 import { worldBounds, type WorldBounds } from '../geo';
 
 const ROAD_WIDTH: Record<string, number> = {
@@ -10,10 +14,36 @@ const ROAD_WIDTH: Record<string, number> = {
   residential: 5.6, living_street: 5, service: 3.6,
 };
 
+/** Half road width in meters for a highway kind (used by puddle placement). */
+export function roadHalfWidth(kind: string): number {
+  return (ROAD_WIDTH[kind] ?? 5) / 2;
+}
+
 const DASHED = new Set(['primary', 'secondary', 'tertiary']);
+const EDGE_LINES = new Set(['primary', 'secondary', 'tertiary', 'residential']);
 const LAMPED = new Set(['primary', 'secondary', 'tertiary', 'residential']);
 const COLLIDE_CELL = 16;
 const NAME_CELL = 30;
+export const CURB_H = 0.12;      // sidewalk slab height above the asphalt
+export const SIDEWALK_W = 2.2;   // sidewalk width per side
+
+// --- facade detail (windows / roofline / shopfronts) ---
+const FLOOR_H = 3.2;            // facade texture: one floor row per cell
+const COL_W = 3.0;              // one window column per cell
+const TILE_W = COL_W * 4;       // facade texture tile = 4 columns × 4 floors
+const TILE_H = FLOOR_H * 4;
+const WIN_CY = 1.4;             // lit-window center height inside its floor row (m)
+const WIN_HW = 0.56;
+const WIN_HH = 0.6;
+const PARAPET_H = 0.45;
+const MAX_LIT_WINDOWS = 60;     // per building
+const ROAD_CELL = 24;
+
+const FACADE_PALETTE = [0x8a8274, 0x877d62, 0x939186, 0x7e8794, 0x79847a, 0x8d7a6c, 0x8a7f6a, 0x948a78];
+// mostly warm home light; cool TV-blue / pale green as rare accents
+const WIN_COLORS = [0xffdcae, 0xffd2a0, 0xffe8c8, 0xf2c194, 0xffdcae, 0xffd2a0, 0xbcd2ea, 0xcfe3d4];
+const AWNING_COLORS = [0x8a3a34, 0x3a6a4e, 0x8a7a3a, 0x3e4a5e, 0x6a6a62];
+const SIGN_COLORS = [0xff6a55, 0x58d8a8, 0x64c0ff, 0xffcf6a, 0xe8e8f0];
 
 interface RingCollider {
   ring: number[][];
@@ -23,11 +53,27 @@ interface RingCollider {
   maxZ: number;
 }
 
-interface Lamp {
+export interface Lamp {
   x: number;
   z: number;
   on: boolean;
   flicker: boolean;
+}
+
+interface GeoBucket { pos: number[]; nor: number[]; col: number[] }
+interface WallBucket extends GeoBucket { uv: number[]; idx: number[] }
+interface BasicBucket { pos: number[]; col: number[]; rnd?: number[] }
+type RoadSeg = [number, number, number, number, number, number]; // x0,z0,x1,z1,halfWidth,roadId
+
+/** Feature switches wired to URL params (bisect pattern) from main.ts. */
+export interface CityOptions {
+  sidewalks?: boolean;    // default true — raised sidewalk slabs + curb collision
+  props?: boolean;        // default true — instanced trees / litter / kios / roof extras
+  displacement?: boolean; // default true — vertex-shader road bumps + breathing boost
+  emissiveFx?: boolean;   // default true — flickering windows/signs, lit kios signs
+  simready?: boolean;     // default true — NVIDIA SimReady props (kerucut, kardus, motor parkir, floodlight)
+  nodyn?: boolean;        // default false — &nodyn: matikan fisika massa prop simready
+  onSimKnock?: (intensity01: number) => void; // prop simready ketabrak (audio)
 }
 
 function hash01(n: number): number {
@@ -59,6 +105,196 @@ function closestOnSeg(px: number, pz: number, ax: number, az: number, bx: number
   return [ax + abx * t, az + abz * t];
 }
 
+function srgb(hex: number, shade = 1): THREE.Color {
+  return new THREE.Color(hex).convertSRGBToLinear().multiplyScalar(shade);
+}
+
+function pushTri(s: GeoBucket, a: number[], b: number[], c: number[], nx: number, ny: number, nz: number, col: THREE.Color): void {
+  s.pos.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  for (let i = 0; i < 3; i++) {
+    s.nor.push(nx, ny, nz);
+    s.col.push(col.r, col.g, col.b);
+  }
+}
+
+/** Vertical quad with verts [start-bottom, end-bottom, end-top, start-top]; normal faces sideways. */
+function pushQuadSide(s: GeoBucket, v: number[][], nx: number, ny: number, nz: number, col: THREE.Color): void {
+  pushTri(s, v[0], v[2], v[1], nx, ny, nz, col);
+  pushTri(s, v[0], v[3], v[2], nx, ny, nz, col);
+}
+
+/** Horizontal quad facing up, verts ordered around the perimeter. */
+function pushQuadUp(s: GeoBucket, v: number[][], col: THREE.Color): void {
+  pushTri(s, v[0], v[1], v[2], 0, 1, 0, col);
+  pushTri(s, v[0], v[2], v[3], 0, 1, 0, col);
+}
+
+/** Flat unlit quad (light pools), verts around the perimeter. */
+function pushQuadFlat(b: BasicBucket, v: number[][], col: THREE.Color): void {
+  b.pos.push(...v[0], ...v[1], ...v[2], ...v[0], ...v[2], ...v[3]);
+  for (let i = 0; i < 6; i++) b.col.push(col.r, col.g, col.b);
+}
+
+function pushGeom(s: GeoBucket, g: THREE.BufferGeometry, col: THREE.Color): void {
+  const ng = g.index ? g.toNonIndexed() : g;
+  const pos = ng.getAttribute('position');
+  const nor = ng.getAttribute('normal');
+  for (let i = 0; i < pos.count; i++) {
+    s.pos.push(pos.getX(i), pos.getY(i), pos.getZ(i));
+    s.nor.push(nor ? nor.getX(i) : 0, nor ? nor.getY(i) : 1, nor ? nor.getZ(i) : 0);
+    s.col.push(col.r, col.g, col.b);
+  }
+  if (ng !== g) ng.dispose();
+  g.dispose();
+}
+
+/** Unlit window/sign quad centered at (cx,cz) on a wall whose outward normal is (nx,nz). */
+function pushLitQuad(lit: BasicBucket, cx: number, cz: number, dx: number, dz: number, nx: number, nz: number,
+  hw: number, yc: number, hh: number, off: number, col: THREE.Color, rand?: number): void {
+  const ox = cx + nx * off;
+  const oz = cz + nz * off;
+  const ax = dx * hw;
+  const az = dz * hw;
+  const a0 = [ox - ax, yc - hh, oz - az];
+  const b0 = [ox + ax, yc - hh, oz + az];
+  const b1 = [ox + ax, yc + hh, oz + az];
+  const a1 = [ox - ax, yc + hh, oz - az];
+  lit.pos.push(...a0, ...b1, ...b0, ...a0, ...a1, ...b1);
+  for (let i = 0; i < 6; i++) lit.col.push(col.r, col.g, col.b);
+  if (lit.rnd && rand !== undefined) {
+    for (let i = 0; i < 6; i++) lit.rnd.push(rand);
+  }
+}
+
+/** Procedural window-grid facade texture: 4×4 cells, one window per cell. */
+function makeFacadeTexture(): THREE.Texture {
+  const CELL = 64;
+  const N = 256;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = N;
+    canvas.height = N;
+    const ctx = canvas.getContext('2d')!;
+    for (let cy = 0; cy < 4; cy++) {
+      for (let cx = 0; cx < 4; cx++) {
+        drawFacadeCell(ctx, cx * CELL, cy * CELL, CELL, cx, cy);
+      }
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = 4;
+    return tex;
+  } catch {
+    // headless (node/test) fallback: plain wall with one dark glass cell
+    const W = 32;
+    const data = new Uint8Array(W * W * 4);
+    for (let y = 0; y < W; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        const win = x > 9 && x < 22 && y > 7 && y < 21;
+        data[i] = data[i + 1] = win ? 30 : 200;
+        data[i + 2] = win ? 38 : 195;
+        data[i + 3] = 255;
+      }
+    }
+    const tex = new THREE.DataTexture(data, W, W);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.needsUpdate = true;
+    return tex;
+  }
+}
+
+function drawFacadeCell(ctx: CanvasRenderingContext2D, x0: number, y0: number, S: number, ci: number, ri: number): void {
+  const r = hash01(ci * 127 + ri * 397 + 7);
+  const base = 196 + Math.floor(hash01(ci * 13 + ri * 71) * 18) - 9;
+  ctx.fillStyle = `rgb(${base},${base - 3},${base - 10})`;
+  ctx.fillRect(x0, y0, S, S);
+  // grime streaks
+  ctx.fillStyle = 'rgba(0,0,0,0.08)';
+  const stains = 1 + Math.floor(hash01(ci * 29 + ri * 53) * 3);
+  for (let q = 0; q < stains; q++) {
+    const sx = x0 + hash01(ci * 61 + ri * 83 + q) * (S - 14);
+    const sw = 3 + hash01(ci * 47 + q) * 9;
+    ctx.fillRect(sx, y0 + S * 0.45, sw, S * 0.55);
+  }
+  // floor slab line + subtle top highlight
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  ctx.fillRect(x0, y0 + S - 3, S, 3);
+  ctx.fillStyle = 'rgba(255,255,255,0.05)';
+  ctx.fillRect(x0, y0, S, 1);
+
+  // window opening
+  const wx = x0 + 19;
+  const wy = y0 + 14;
+  const ww = 26;
+  const wh = 28;
+  ctx.fillStyle = '#7e7a70';
+  ctx.fillRect(wx - 3, wy - 3, ww + 6, wh + 6);
+  ctx.fillStyle = '#5c584e';
+  ctx.fillRect(wx - 3, wy + wh, ww + 6, 4);
+  ctx.fillStyle = '#a9a49a';
+  ctx.fillRect(wx - 4, wy + wh + 1, ww + 8, 3);
+  if (r > 0.9) {
+    // metal shutter
+    ctx.fillStyle = '#5e5a52';
+    ctx.fillRect(wx, wy, ww, wh);
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    for (let yy = wy + 3; yy < wy + wh; yy += 4) ctx.fillRect(wx, yy, ww, 2);
+  } else {
+    const curt = r < 0.18;
+    const broken = r >= 0.46 && r < 0.52;
+    ctx.fillStyle = curt ? '#3a4450' : broken ? '#10151b' : '#222a33';
+    ctx.fillRect(wx, wy, ww, wh);
+    ctx.fillStyle = 'rgba(140,160,190,0.16)';
+    ctx.fillRect(wx, wy, ww, 7);
+    if (curt) {
+      ctx.fillStyle = 'rgba(20,24,30,0.5)';
+      for (let xx = wx + 3; xx < wx + ww; xx += 5) ctx.fillRect(xx, wy + 4, 2, wh - 8);
+    }
+    if (broken) {
+      ctx.strokeStyle = 'rgba(190,200,210,0.35)';
+      ctx.beginPath();
+      ctx.moveTo(wx + 4, wy + 3);
+      ctx.lineTo(wx + ww - 6, wy + wh - 4);
+      ctx.stroke();
+    }
+    if (r >= 0.3 && r < 0.46) {
+      ctx.fillStyle = 'rgba(0,0,0,0.4)';
+      ctx.fillRect(wx + ww / 2 - 1, wy, 2, wh);
+    }
+  }
+  if (r >= 0.18 && r < 0.3) {
+    // AC unit below the window
+    ctx.fillStyle = '#6d6d66';
+    ctx.fillRect(wx + 3, wy + wh + 4, 18, 9);
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    for (let xx = wx + 5; xx < wx + 19; xx += 4) ctx.fillRect(xx, wy + wh + 6, 2, 5);
+  }
+  if (r >= 0.52 && r < 0.62) {
+    // balcony rail
+    ctx.fillStyle = 'rgba(30,32,36,0.85)';
+    for (let yy = wy + wh + 3; yy < wy + wh + 12; yy += 3) ctx.fillRect(wx - 4, yy, ww + 8, 1.4);
+    ctx.fillRect(wx - 4, wy + wh + 2, 1.6, 10);
+    ctx.fillRect(wx + ww + 2.4, wy + wh + 2, 1.6, 10);
+  }
+}
+
+/** Per-building wall tint, sRGB palette converted to linear for vertex colors. */
+function facadeTint(seed: number): [number, number, number] {
+  const c = new THREE.Color();
+  const h = hash01(seed * 3 + 1);
+  if (h < 0.05) c.setHex(0x3f3a34);       // abandoned, near-black
+  else if (h < 0.09) c.setHex(0x3d4644);  // shuttered dark block
+  else c.setHex(FACADE_PALETTE[Math.floor(hash01(seed * 11 + 3) * FACADE_PALETTE.length) % FACADE_PALETTE.length]);
+  c.convertSRGBToLinear();
+  c.multiplyScalar(0.78 + hash01(seed * 13 + 9) * 0.4);
+  return [c.r, c.g, c.b];
+}
+
 export class City {
   readonly bounds: WorldBounds;
   readonly group = new THREE.Group();
@@ -67,27 +303,81 @@ export class City {
   private readonly colliders: Map<string, RingCollider[]> = new Map();
   private readonly nameHash = new Map<string, { name: string; x: number; z: number }[]>();
   private readonly dynLights: THREE.PointLight[] = [];
+  private readonly roadHash = new Map<string, RoadSeg[]>();
+  private facadeTex: THREE.Texture | null = null;
+  private asphalt: ReturnType<typeof makeAsphalt> | null = null;
+  private concrete: ReturnType<typeof makeConcrete> | null = null;
+  private sidewalkTex: ReturnType<typeof makeConcrete> | null = null;
+  private roofTiles: ReturnType<typeof makeRoofTiles> | null = null;
+  private detailTex: THREE.Texture | null = null;
+  private roadDisp: RoadDisplacement | null = null;
+  private readonly flickerTime = { value: 0 };
+  readonly roofSpots: { x: number; z: number; y: number }[] = [];
+  props: { group: THREE.Group; update(time: number): void } | null = null;
+  private simReady: SimReadyWorld | null = null;
+  private readonly tmpColor = new THREE.Color();
   private lightTimer = 0;
   private flickerPhase = 0;
 
-  constructor(private readonly data: CityData) {
+  constructor(private readonly data: CityData, private readonly opts: CityOptions = {}) {
     this.bounds = worldBounds(data.meta);
     this.buildGround();
+    this.buildRoadHash();
     this.buildRoads();
+    if (this.opts.sidewalks !== false) this.buildSidewalks();
     this.buildBuildings();
     this.buildLamps();
-    this.buildSky();
+    if (this.opts.props !== false) this.buildProps();
     for (let i = 0; i < 4; i++) {
-      const l = new THREE.PointLight(0xffd9a0, 0, 34, 1);
+      const l = new THREE.PointLight(0xffb35c, 0, 44, 1.8);
       this.group.add(l);
       this.dynLights.push(l);
     }
   }
 
+  private getAsphalt(): ReturnType<typeof makeAsphalt> {
+    if (!this.asphalt) this.asphalt = makeAsphalt();
+    return this.asphalt;
+  }
+
+  private getConcrete(): ReturnType<typeof makeConcrete> {
+    if (!this.concrete) this.concrete = makeConcrete();
+    return this.concrete;
+  }
+
+  /** Own texture instance: the ground plane retunes repeat on the shared one. */
+  private getSidewalkTex(): ReturnType<typeof makeConcrete> {
+    if (!this.sidewalkTex) this.sidewalkTex = makeConcrete();
+    return this.sidewalkTex;
+  }
+
+  private getRoofTiles(): ReturnType<typeof makeRoofTiles> {
+    if (!this.roofTiles) this.roofTiles = makeRoofTiles();
+    return this.roofTiles;
+  }
+
+  private getDetailTex(): THREE.Texture {
+    if (!this.detailTex) this.detailTex = makeDetailTexture();
+    return this.detailTex;
+  }
+
   private buildGround(): void {
     const g = new THREE.PlaneGeometry(3400, 3400);
     g.rotateX(-Math.PI / 2);
-    const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ color: 0x14161a }));
+    const concrete = this.getConcrete();
+    concrete.map.repeat.set(850, 850);
+    concrete.normalMap.repeat.set(850, 850);
+    concrete.roughnessMap.repeat.set(850, 850);
+    const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+      color: 0x8e9298,
+      map: concrete.map,
+      normalMap: concrete.normalMap,
+      roughnessMap: concrete.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.02,
+    }));
+    applyDetailLayer(mesh.material as THREE.MeshStandardMaterial, this.getDetailTex(), 9, 0.15);
+    mesh.receiveShadow = true;
     mesh.position.y = 0;
     this.group.add(mesh);
   }
@@ -96,8 +386,11 @@ export class City {
     const pos: number[] = [];
     const col: number[] = [];
     const nor: number[] = [];
+    const uv: number[] = [];
     const dashPos: number[] = [];
     const dashCol: number[] = [];
+    const edgePos: number[] = [];
+    const edgeCol: number[] = [];
     const nameHash = this.nameHash;
 
     const addSample = (x: number, z: number, name: string) => {
@@ -112,11 +405,12 @@ export class City {
     for (const r of this.data.roads) {
       const w = ROAD_WIDTH[r.k] ?? 5;
       const shade = 0.9 + hash01(r.i) * 0.2;
-      const cr = 0.17 * shade;
-      const cg = 0.173 * shade;
-      const cb = 0.183 * shade;
-      const dashColor: [number, number, number] = [0.38, 0.35, 0.18];
+      const cr = 0.33 * shade;
+      const cg = 0.325 * shade;
+      const cb = 0.32 * shade;
+      const dashColor: [number, number, number] = [0.62, 0.58, 0.30];
       let acc = 0;
+      let s = 0; // cumulative length along the polyline, in meters
 
       for (let i = 1; i < r.p.length; i++) {
         const [x0, z0] = r.p[i - 1];
@@ -127,6 +421,10 @@ export class City {
         const dz = (z1 - z0) / len;
         const nx = -dz * (w / 2);
         const nz = dx * (w / 2);
+        const u0 = s / 4;
+        const u1 = (s + len) / 4;
+        const v0 = 0;
+        const v1 = w / 4;
         // two triangles of the segment ribbon
         pos.push(
           x0 + nx, 0.05, z0 + nz,
@@ -140,6 +438,10 @@ export class City {
           col.push(cr, cg, cb);
           nor.push(0, 1, 0);
         }
+        // uv ribbon: u along the road, v across it (4 m asphalt tile)
+        uv.push(u0, v1, u0, v0, u1, v1, u0, v0, u1, v0, u1, v1);
+
+        s += len;
 
         // sample street names along the polyline
         acc += len;
@@ -170,6 +472,27 @@ export class City {
             for (let k = 0; k < 6; k++) dashCol.push(...dashColor);
           }
         }
+
+        // continuous white edge lines near the kerb (seperti referensi foto)
+        if (EDGE_LINES.has(r.k)) {
+          const lw = 0.09;
+          const eo = w / 2 - 0.38;
+          for (const side of [1, -1]) {
+            const ax = -dz * (eo - lw) * side;
+            const az = dx * (eo - lw) * side;
+            const bx = -dz * (eo + lw) * side;
+            const bz = dx * (eo + lw) * side;
+            edgePos.push(
+              x0 + ax, 0.07, z0 + az,
+              x0 + bx, 0.07, z0 + bz,
+              x1 + ax, 0.07, z1 + az,
+              x0 + bx, 0.07, z0 + bz,
+              x1 + bx, 0.07, z1 + bz,
+              x1 + ax, 0.07, z1 + az,
+            );
+            for (let k = 0; k < 6; k++) edgeCol.push(0.58, 0.56, 0.46);
+          }
+        }
       }
     }
 
@@ -177,70 +500,672 @@ export class City {
     g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
     g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
     g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
-    this.group.add(new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true })));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    const asphalt = this.getAsphalt();
+    const road = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: asphalt.map,
+      normalMap: asphalt.normalMap,
+      roughnessMap: asphalt.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.0,
+      normalScale: new THREE.Vector2(1.0, 1.0),
+    }));
+    const roadMat = road.material as THREE.MeshStandardMaterial;
+    applyDetailLayer(roadMat, this.getDetailTex(), 26, 0.2);
+    if (this.opts.displacement !== false) this.roadDisp = applyRoadDisplacement(roadMat);
+    road.receiveShadow = true;
+    this.group.add(road);
 
     if (dashPos.length > 0) {
       const gd = new THREE.BufferGeometry();
       gd.setAttribute('position', new THREE.Float32BufferAttribute(dashPos, 3));
       gd.setAttribute('color', new THREE.Float32BufferAttribute(dashCol, 3));
       gd.setAttribute('normal', new THREE.Float32BufferAttribute(new Array(dashPos.length).fill(0).map((_, i) => (i % 3 === 1 ? 1 : 0)), 3));
-      this.group.add(new THREE.Mesh(gd, new THREE.MeshLambertMaterial({ vertexColors: true })));
+      this.group.add(new THREE.Mesh(gd, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.0 })));
+    }
+    if (edgePos.length > 0) {
+      const ge = new THREE.BufferGeometry();
+      ge.setAttribute('position', new THREE.Float32BufferAttribute(edgePos, 3));
+      ge.setAttribute('color', new THREE.Float32BufferAttribute(edgeCol, 3));
+      ge.setAttribute('normal', new THREE.Float32BufferAttribute(new Array(edgePos.length).fill(0).map((_, i) => (i % 3 === 1 ? 1 : 0)), 3));
+      this.group.add(new THREE.Mesh(ge, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5, metalness: 0.0 })));
     }
   }
 
-  private buildBuildings(): void {
-    const geos: THREE.BufferGeometry[] = [];
-    const color = new THREE.Color();
-    for (const b of this.data.buildings) {
-      const geo = this.extrudeBuilding(b);
-      if (!geo) continue;
-      const h01 = hash01(this.buildingSeed(b));
-      if (h01 < 0.08) color.setHSL(h01 < 0.04 ? 0.0 : 0.5, 0.35, 0.17);
-      else color.setHSL(0.6, 0.18, 0.12 + h01 * 0.07);
-      const count = geo.getAttribute('position').count;
-      const colors = new Float32Array(count * 3);
-      for (let i = 0; i < count; i++) {
-        colors[i * 3] = color.r;
-        colors[i * 3 + 1] = color.g;
-        colors[i * 3 + 2] = color.b;
+  /**
+   * Raised sidewalk slabs on both sides of every road, built from short
+   * chunks so intersections get curb cuts. The curb is collidable — the bike
+   * is clamped back onto the asphalt by curbCollide(); kios (props.ts) stand
+   * on these slabs, so both the "aspal | trotoar | kios" layering and its
+   * collision come from this one system.
+   */
+  private buildSidewalks(): void {
+    const tex = this.getSidewalkTex();
+    interface Slab { pos: number[]; nor: number[]; col: number[]; uv: number[] }
+    const top: Slab = { pos: [], nor: [], col: [], uv: [] };
+    const face: Slab = { pos: [], nor: [], col: [], uv: [] };
+    const quad = (
+      out: Slab,
+      a: number[], b: number[], c: number[], d: number[],
+      uva: number[], uvb: number[], uvc: number[], uvd: number[],
+      nx: number, ny: number, nz: number, col: [number, number, number],
+    ): void => {
+      const verts = [a, b, c, a, c, d];
+      const uvs = [uva, uvb, uvc, uva, uvc, uvd];
+      for (let i = 0; i < 6; i++) {
+        out.pos.push(verts[i][0], verts[i][1], verts[i][2]);
+        out.nor.push(nx, ny, nz);
+        out.col.push(col[0], col[1], col[2]);
+        out.uv.push(uvs[i][0], uvs[i][1]);
       }
-      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-      const uv = geo.getAttribute('uv');
-      if (uv) geo.deleteAttribute('uv');
-      geos.push(geo);
+    };
+    for (const r of this.data.roads) {
+      const w = ROAD_WIDTH[r.k] ?? 5;
+      const hw = w / 2;
+      const shade = 0.72 + hash01(r.i * 5 + 3) * 0.3;
+      const col: [number, number, number] = [0.5 * shade, 0.5 * shade, 0.53 * shade];
+      let s = 0;
+      for (let i = 1; i < r.p.length; i++) {
+        const [x0, z0] = r.p[i - 1];
+        const [x1, z1] = r.p[i];
+        const len = Math.hypot(x1 - x0, z1 - z0);
+        if (len < 0.05) continue;
+        const dx = (x1 - x0) / len;
+        const dz = (z1 - z0) / len;
+        const chunks = Math.max(1, Math.ceil(len / 2.4));
+        const cl = len / chunks;
+        for (let ch = 0; ch < chunks; ch++) {
+          const d0 = ch * cl;
+          const d1 = (ch + 1) * cl;
+          const mx = x0 + dx * ((d0 + d1) / 2);
+          const mz = z0 + dz * ((d0 + d1) / 2);
+          if (this.gapToOtherRoad(mx, mz, r.i) < 1.0) continue; // curb cut at intersections
+          const uA = (s + d0) / 2.2;
+          const uB = (s + d1) / 2.2;
+          for (const side of [1, -1]) {
+            const ix0 = x0 - dz * hw * side, iz0 = z0 + dx * hw * side;
+            const ix1 = x1 - dz * hw * side, iz1 = z1 + dx * hw * side;
+            const ox0 = x0 - dz * (hw + SIDEWALK_W) * side, oz0 = z0 + dx * (hw + SIDEWALK_W) * side;
+            const ox1 = x1 - dz * (hw + SIDEWALK_W) * side, oz1 = z1 + dx * (hw + SIDEWALK_W) * side;
+            const vI = hw / 2.2;
+            const vO = (hw + SIDEWALK_W) / 2.2;
+            quad(top,
+              [ix0, CURB_H, iz0], [ix1, CURB_H, iz1], [ox1, CURB_H, oz1], [ox0, CURB_H, oz0],
+              [uA, vI], [uB, vI], [uB, vO], [uA, vO],
+              0, 1, 0, col);
+            const fc = col[0] * 0.85;
+            quad(face,
+              [ix0, 0, iz0], [ix1, 0, iz1], [ix1, CURB_H, iz1], [ix0, CURB_H, iz0],
+              [uA, 0], [uB, 0], [uB, CURB_H / 0.6], [uA, CURB_H / 0.6],
+              dz * side, 0, -dx * side, [fc, fc, fc * 1.03]);
+          }
+        }
+        s += len;
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute([...top.pos, ...face.pos], 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute([...top.nor, ...face.nor], 3));
+    g.setAttribute('color', new THREE.Float32BufferAttribute([...top.col, ...face.col], 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute([...top.uv, ...face.uv], 2));
+    const mat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: tex.map,
+      normalMap: tex.normalMap,
+      roughnessMap: tex.roughnessMap,
+      roughness: 1.0,
+      metalness: 0.0,
+      side: THREE.DoubleSide,
+    });
+    applyDetailLayer(mat, this.getDetailTex(), 18, 0.13);
+    const mesh = new THREE.Mesh(g, mat);
+    mesh.receiveShadow = true;
+    this.group.add(mesh);
+  }
+
+  /** Clearance from (x,z) to the nearest road this build doesn't own. */
+  private gapToOtherRoad(x: number, z: number, excludeRoad: number): number {
+    let best = Infinity;
+    const cx = Math.floor(x / ROAD_CELL);
+    const cz = Math.floor(z / ROAD_CELL);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.roadHash.get(`${cx + dx},${cz + dz}`);
+        if (!list) continue;
+        for (const [x0, z0, x1, z1, hw, idx] of list) {
+          if (idx === excludeRoad) continue;
+          const [qx, qz] = closestOnSeg(x, z, x0, z0, x1, z1);
+          const d = Math.hypot(x - qx, z - qz) - hw;
+          if (d < best) best = d;
+        }
+      }
+    }
+    return best;
+  }
+
+  /** Nearest road centerline distance + half width (null when far from any road). */
+  roadProbe(x: number, z: number, excludeRoad = -1): { d: number; hw: number } | null {
+    let best = Infinity;
+    let bestHw = 0;
+    const cx = Math.floor(x / ROAD_CELL);
+    const cz = Math.floor(z / ROAD_CELL);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.roadHash.get(`${cx + dx},${cz + dz}`);
+        if (!list) continue;
+        for (const [x0, z0, x1, z1, hw, idx] of list) {
+          if (idx === excludeRoad) continue;
+          const [qx, qz] = closestOnSeg(x, z, x0, z0, x1, z1);
+          const d = Math.hypot(x - qx, z - qz);
+          if (d < best) {
+            best = d;
+            bestHw = hw;
+          }
+        }
+      }
+    }
+    return best === Infinity ? null : { d: best, hw: bestHw };
+  }
+
+  /**
+   * Curb collision: while the rider stands on a sidewalk band (and not on any
+   * road — junctions stay open), push them back onto the asphalt. Runs off the
+   * same spatial hash as building collision, so there is no new physics path.
+   */
+  private curbCollide(x: number, z: number, r: number): { px: number; pz: number } | null {
+    const cx = Math.floor(x / ROAD_CELL);
+    const cz = Math.floor(z / ROAD_CELL);
+    let bestD = Infinity;
+    let bestHw = 0;
+    let bq: [number, number] = [0, 0];
+    let onRoad = false;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.roadHash.get(`${cx + dx},${cz + dz}`);
+        if (!list) continue;
+        for (const [x0, z0, x1, z1, hw] of list) {
+          const [qx, qz] = closestOnSeg(x, z, x0, z0, x1, z1);
+          const d = Math.hypot(x - qx, z - qz);
+          if (d <= hw + 0.02) onRoad = true;
+          if (d < bestD) {
+            bestD = d;
+            bestHw = hw;
+            bq = [qx, qz];
+          }
+        }
+      }
+    }
+    if (onRoad || bestD === Infinity || bestD <= bestHw || bestD > bestHw + SIDEWALK_W) return null;
+    const ux = (x - bq[0]) / bestD;
+    const uz = (z - bq[1]) / bestD;
+    const tx = bq[0] + ux * Math.max(bestHw - r, 0.1);
+    const tz = bq[1] + uz * Math.max(bestHw - r, 0.1);
+    return { px: tx - x, pz: tz - z };
+  }
+
+  private buildBuildings(): void {
+    const wall: WallBucket = { pos: [], nor: [], col: [], uv: [], idx: [] };
+    const solid: GeoBucket = { pos: [], nor: [], col: [] };
+    const lit: BasicBucket = { pos: [], col: [] };
+    const flick: BasicBucket = { pos: [], col: [], rnd: [] };
+    const roof: WallBucket = { pos: [], nor: [], col: [], uv: [], idx: [] };
+    const pool: BasicBucket = { pos: [], col: [] };
+    for (const b of this.data.buildings) {
+      const p = b.p;
+      if (p.length < 3 || b.h < 2.5) continue;
+      let area2 = 0;
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (let i = 0; i < p.length; i++) {
+        const a = p[i];
+        const c = p[(i + 1) % p.length];
+        area2 += a[0] * c[1] - c[0] * a[1];
+        if (a[0] < minX) minX = a[0];
+        if (a[0] > maxX) maxX = a[0];
+        if (a[1] < minZ) minZ = a[1];
+        if (a[1] > maxZ) maxZ = a[1];
+      }
+      // shoelace-positive ring so the outward normal of edge A→B is (dz, -dx)
+      const ring = area2 < 0 ? [...p].reverse() : p;
+      const seed = this.buildingSeed(b);
+      const tint = facadeTint(seed);
+      const uOff = hash01(seed * 17 + 2) * TILE_W;
+      this.pushWalls(ring, b.h, tint, seed, uOff, wall, lit, flick);
+      this.pushRoof(ring, b.h, tint, solid, roof);
+      this.pushRoofClutter(ring, minX, maxX, minZ, maxZ, b.h, seed, solid);
+      this.pushShopfronts(ring, b.h, seed, solid, lit, flick, pool);
       this.addCollider(b);
     }
-    const merged = mergeGeometries(geos, false);
-    geos.forEach((g) => g.dispose());
-    if (!merged) return;
-    const mesh = new THREE.Mesh(merged, new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true }));
-    this.group.add(mesh);
+
+    // facades: window-grid texture multiplied by per-building vertex tint
+    const wallGeo = new THREE.BufferGeometry();
+    wallGeo.setAttribute('position', new THREE.Float32BufferAttribute(wall.pos, 3));
+    wallGeo.setAttribute('normal', new THREE.Float32BufferAttribute(wall.nor, 3));
+    wallGeo.setAttribute('color', new THREE.Float32BufferAttribute(wall.col, 3));
+    wallGeo.setAttribute('uv', new THREE.Float32BufferAttribute(wall.uv, 2));
+    wallGeo.setIndex(wall.idx);
+    const wallMesh = new THREE.Mesh(wallGeo, new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: this.getFacadeTex(),
+      normalMap: makeFacadeNormal(),
+      roughness: 0.92,
+      metalness: 0.0,
+      normalScale: new THREE.Vector2(0.9, 0.9),
+    }));
+    wallMesh.castShadow = true;
+    wallMesh.receiveShadow = true;
+    this.group.add(wallMesh);
+
+    if (solid.pos.length) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(solid.pos, 3));
+      g.setAttribute('normal', new THREE.Float32BufferAttribute(solid.nor, 3));
+      g.setAttribute('color', new THREE.Float32BufferAttribute(solid.col, 3));
+      const solidMesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.9,
+        metalness: 0.04,
+      }));
+      solidMesh.castShadow = true;
+      solidMesh.receiveShadow = true;
+      this.group.add(solidMesh);
+    }
+    if (roof.pos.length) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(roof.pos, 3));
+      g.setAttribute('normal', new THREE.Float32BufferAttribute(roof.nor, 3));
+      g.setAttribute('color', new THREE.Float32BufferAttribute(roof.col, 3));
+      g.setAttribute('uv', new THREE.Float32BufferAttribute(roof.uv, 2));
+      const tiles = this.getRoofTiles();
+      const roofMesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        map: tiles.map,
+        normalMap: tiles.normalMap,
+        roughnessMap: tiles.roughnessMap,
+        roughness: 0.95,
+        metalness: 0.0,
+        normalScale: new THREE.Vector2(1.1, 1.1),
+      }));
+      roofMesh.castShadow = true;
+      roofMesh.receiveShadow = true;
+      this.group.add(roofMesh);
+    }
+    if (lit.pos.length) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(lit.pos, 3));
+      g.setAttribute('color', new THREE.Float32BufferAttribute(lit.col, 3));
+      this.group.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true }))); // unlit → glows in the dark
+    }
+    if (flick.pos.length) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(flick.pos, 3));
+      g.setAttribute('color', new THREE.Float32BufferAttribute(flick.col, 3));
+      g.setAttribute('aRand', new THREE.Float32BufferAttribute(flick.rnd ?? [], 1));
+      const fm = new THREE.Mesh(g, this.makeFlickerMaterial());
+      fm.renderOrder = 1;
+      this.group.add(fm);
+    }
+    if (pool.pos.length) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pool.pos, 3));
+      g.setAttribute('color', new THREE.Float32BufferAttribute(pool.col, 3));
+      this.group.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+        vertexColors: true, transparent: true, opacity: 0.15,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+      })));
+    }
   }
 
   private buildingSeed(b: BuildingData): number {
     return Math.round((b.p[0][0] * 7 + b.p[0][1] * 13 + b.h * 29) * 100);
   }
 
-  private extrudeBuilding(b: BuildingData): THREE.BufferGeometry | null {
-    if (b.p.length < 3) return null;
-    const pts = b.p.map(([x, z]) => new THREE.Vector2(x, -z));
-    // ensure counter-clockwise winding so extruded walls face outward
-    let area = 0;
-    for (let i = 0; i < pts.length; i++) {
-      const a = pts[i];
-      const c = pts[(i + 1) % pts.length];
-      area += a.x * c.y - c.x * a.y;
+  private getFacadeTex(): THREE.Texture {
+    if (!this.facadeTex) this.facadeTex = makeFacadeTexture();
+    return this.facadeTex;
+  }
+
+  /**
+   * Unlit HDR quads that flicker: per-vertex `aRand < 0.5` = TV-blue wobble,
+   * otherwise neon signs with occasional dropouts. Time shared by all quads.
+   */
+  private makeFlickerMaterial(): THREE.MeshBasicMaterial {
+    const m = new THREE.MeshBasicMaterial({ vertexColors: true });
+    const time = this.flickerTime;
+    m.onBeforeCompile = (sh) => {
+      sh.uniforms.uTime = time;
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nattribute float aRand;\nvarying float vRand;')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\nvRand = aRand;');
+      sh.fragmentShader = sh.fragmentShader
+        .replace('#include <common>', '#include <common>\nuniform float uTime;\nvarying float vRand;')
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+          {
+            float isTV = step(0.5, fract(vRand * 13.7));
+            float tv = 0.60 + 0.40 * (0.5 + 0.5 * sin(uTime * 15.0 + vRand * 91.0) * sin(uTime * 23.7 + vRand * 47.0));
+            float drop = step(0.16, 0.5 + 0.5 * sin(uTime * 21.0 + vRand * 57.0) * sin(uTime * 3.1 + vRand * 9.0));
+            diffuseColor.rgb *= mix(0.25 + 0.75 * drop, tv, isTV);
+          }`,
+        );
+    };
+    m.customProgramCacheKey = () => 'flicker-lit';
+    return m;
+  }
+
+  /** Textured wall quads with a window grid; sparse lit windows locked to the same grid. */
+  private pushWalls(ring: number[][], h: number, tint: [number, number, number], seed: number, uOff: number,
+    wall: GeoBucket & { uv: number[]; idx: number[] }, lit: BasicBucket, flick: BasicBucket): void {
+    const dead = hash01(seed * 3 + 11) < 0.14; // fully dark buildings: nobody is awake in there
+    let litProb = dead ? 0 : 0.1 + hash01(seed * 23 + 5) * 0.16;
+    if (!dead && h > 15) litProb = Math.min(0.3, litProb + 0.05);
+    let litCount = 0;
+    let s = 0;
+    for (let i = 0; i < ring.length; i++) {
+      const [x0, z0] = ring[i];
+      const [x1, z1] = ring[(i + 1) % ring.length];
+      const len = Math.hypot(x1 - x0, z1 - z0);
+      if (len < 0.05) continue;
+      const dx = (x1 - x0) / len;
+      const dz = (z1 - z0) / len;
+      const nx = dz;
+      const nz = -dx;
+      const base = wall.pos.length / 3;
+      wall.pos.push(x0, 0, z0, x1, 0, z1, x1, h, z1, x0, h, z0);
+      for (let k = 0; k < 4; k++) {
+        wall.nor.push(nx, 0, nz);
+        wall.col.push(tint[0], tint[1], tint[2]);
+      }
+      const u0 = (s + uOff) / TILE_W;
+      wall.uv.push(u0, 0, u0 + len / TILE_W, 0, u0 + len / TILE_W, h / TILE_H, u0, h / TILE_H);
+      wall.idx.push(base, base + 2, base + 1, base, base + 3, base + 2);
+
+      if (litProb > 0) {
+        for (let k = 0; (k + 0.5) * COL_W <= len - 1.1; k++) {
+          const sc = (k + 0.5) * COL_W;
+          const cx = x0 + dx * sc;
+          const cz = z0 + dz * sc;
+          for (let f = 0; f < 16; f++) {
+            const yc = f * FLOOR_H + WIN_CY;
+            if (yc - WIN_HH < 0.5 || yc + WIN_HH > h - 0.2) break;
+            if (litCount >= MAX_LIT_WINDOWS) break;
+            if (hash01(seed * 31 + i * 733 + k * 97 + f * 41 + 13) >= litProb) continue;
+            litCount++;
+            if (this.opts.emissiveFx !== false && hash01(seed * 43 + k * 29 + f * 61) < 0.13) {
+              // TV-lit rooms: cool blue, wobbling in the flicker material
+              const tvCol = this.tmpColor.setHex(0xbcd2ea).convertSRGBToLinear()
+                .multiplyScalar(1.35 + hash01(seed + k * 7 + f) * 0.65);
+              pushLitQuad(flick, cx, cz, dx, dz, nx, nz, WIN_HW, yc, WIN_HH, 0.07, tvCol, hash01(seed + k * 3 + f) * 0.5);
+            } else {
+              const col = this.tmpColor.setHex(WIN_COLORS[Math.floor(hash01(seed + k * 17 + f * 3 + i) * WIN_COLORS.length) % WIN_COLORS.length])
+                .convertSRGBToLinear()
+                .multiplyScalar((0.45 + hash01(seed + k * 7 + f) * 0.35) * 2.3); // HDR: feeds bloom
+              pushLitQuad(lit, cx, cz, dx, dz, nx, nz, WIN_HW, yc, WIN_HH, 0.07, col);
+            }
+          }
+        }
+      }
+      s += len;
     }
-    if (area < 0) pts.reverse();
-    const shape = new THREE.Shape(pts);
-    let geo: THREE.ExtrudeGeometry;
+  }
+
+  /** Roof cap (earcut, correct for concave footprints) + parapet band on every edge. */
+  private pushRoof(ring: number[][], h: number, tint: [number, number, number], solid: GeoBucket,
+    roof: GeoBucket & { uv: number[] }): void {
+    const shape = new THREE.Shape(ring.map(([x, z]) => new THREE.Vector2(x, -z)));
+    let cap: THREE.BufferGeometry | null = null;
     try {
-      geo = new THREE.ExtrudeGeometry(shape, { depth: b.h, bevelEnabled: false, steps: 1, curveSegments: 1 });
+      cap = new THREE.ShapeGeometry(shape);
     } catch {
-      return null; // malformed ring — skip rather than break the build
+      cap = null; // malformed ring — walls and parapet still render
     }
-    geo.rotateX(-Math.PI / 2);
-    return geo;
+    if (cap) {
+      cap.rotateX(-Math.PI / 2);
+      cap.translate(0, h + 0.02, 0);
+      // roof caps get the genteng (clay tile) material: own bucket with UVs
+      const pos = cap.getAttribute('position');
+      const uv = cap.getAttribute('uv');
+      const idx = cap.getIndex();
+      const rc = new THREE.Color(tint[0], tint[1], tint[2]).multiplyScalar(0.62);
+      const cnt = idx ? idx.count : pos.count;
+      for (let i = 0; i < cnt; i++) {
+        const vi = idx ? idx.getX(i) : i;
+        roof.pos.push(pos.getX(vi), pos.getY(vi), pos.getZ(vi));
+        roof.nor.push(0, 1, 0);
+        roof.col.push(rc.r, rc.g, rc.b);
+        roof.uv.push(
+          (uv ? uv.getX(vi) : pos.getX(vi)) * 0.55,
+          (uv ? uv.getY(vi) : -pos.getZ(vi)) * 0.55,
+        );
+      }
+      cap.dispose();
+    }
+    const off = 0.14;
+    const ph = h >= 15 ? PARAPET_H + 0.15 : PARAPET_H;
+    const bandCol = new THREE.Color(tint[0], tint[1], tint[2]).multiplyScalar(0.9);
+    for (let i = 0; i < ring.length; i++) {
+      const [x0, z0] = ring[i];
+      const [x1, z1] = ring[(i + 1) % ring.length];
+      const len = Math.hypot(x1 - x0, z1 - z0);
+      if (len < 0.05) continue;
+      const dx = (x1 - x0) / len;
+      const dz = (z1 - z0) / len;
+      const nx = dz * off;
+      const nz = -dx * off;
+      pushQuadSide(solid, [
+        [x0 + nx, h, z0 + nz], [x1 + nx, h, z1 + nz],
+        [x1 + nx, h + ph, z1 + nz], [x0 + nx, h + ph, z0 + nz],
+      ], dz, 0, -dx, bandCol);
+      pushQuadUp(solid, [
+        [x0, h + ph, z0], [x1, h + ph, z1],
+        [x1 + nx, h + ph, z1 + nz], [x0 + nx, h + ph, z0 + nz],
+      ], bandCol);
+    }
+  }
+
+  /** Rooftop clutter: stair penthouse, water tank on legs, antenna, AC condensers. */
+  private pushRoofClutter(ring: number[][], minX: number, maxX: number, minZ: number, maxZ: number,
+    h: number, seed: number, solid: GeoBucket): void {
+    const fw = maxX - minX;
+    const fd = maxZ - minZ;
+    if (fw < 2 || fd < 2) return;
+    const cx = (minX + maxX) / 2;
+    const cz = (minZ + maxZ) / 2;
+    const y = h + 0.05;
+    if (fw >= 3.2 && fd >= 3.2) {
+      // candidate spot for instanced roof props (satellite dish, bamboo pole)
+      this.roofSpots.push({
+        x: cx + (hash01(seed * 5 + 1) - 0.5) * fw * 0.5,
+        z: cz + (hash01(seed * 7 + 2) - 0.5) * fd * 0.5,
+        y,
+      });
+    }
+    const dark = new THREE.Color(0x1f242a).convertSRGBToLinear();
+    if (h >= 9 && hash01(seed * 101 + 7) < 0.4) {
+      const w = fw * (0.22 + hash01(seed * 13) * 0.18);
+      const d = fd * (0.22 + hash01(seed * 29) * 0.18);
+      const g = new THREE.BoxGeometry(w, 2.5, d);
+      g.translate(cx + (hash01(seed * 31) - 0.5) * (fw - w) * 0.7, y + 1.22, cz + (hash01(seed * 37) - 0.5) * (fd - d) * 0.7);
+      pushGeom(solid, g, new THREE.Color(0x6a6458).convertSRGBToLinear().multiplyScalar(0.8));
+    }
+    if (h >= 5 && fw * fd >= 50 && hash01(seed * 57 + 3) < 0.22) {
+      let tx = cx + (hash01(seed * 71) - 0.5) * fw * 0.4;
+      let tz = cz + (hash01(seed * 73) - 0.5) * fd * 0.4;
+      if (!pointInRing(ring, tx, tz)) {
+        tx = cx;
+        tz = cz;
+      }
+      const legH = 0.9;
+      const b1 = new THREE.BoxGeometry(1.1, legH, 0.12);
+      b1.translate(tx, y + legH / 2, tz);
+      pushGeom(solid, b1, dark);
+      const b2 = new THREE.BoxGeometry(0.12, legH, 1.1);
+      b2.translate(tx, y + legH / 2, tz);
+      pushGeom(solid, b2, dark);
+      const tank = new THREE.CylinderGeometry(0.8, 0.85, 1.5, 7);
+      tank.translate(tx, y + legH + 0.78, tz);
+      pushGeom(solid, tank, new THREE.Color(0x2a3440).convertSRGBToLinear().multiplyScalar(1.2));
+    }
+    if (hash01(seed * 77 + 17) < 0.18) {
+      const alen = 2.2 + hash01(seed * 79) * 2.2;
+      let ax = cx + (hash01(seed * 83) - 0.5) * fw * 0.5;
+      let az = cz + (hash01(seed * 89) - 0.5) * fd * 0.5;
+      if (!pointInRing(ring, ax, az)) {
+        ax = cx;
+        az = cz;
+      }
+      const ant = new THREE.CylinderGeometry(0.03, 0.05, alen, 4);
+      ant.translate(ax, y + alen / 2, az);
+      pushGeom(solid, ant, dark);
+      const cross = new THREE.BoxGeometry(0.5, 0.05, 0.05);
+      cross.translate(ax, y + alen - 0.5, az);
+      pushGeom(solid, cross, dark);
+    }
+    const acCount = hash01(seed * 97 + 23) < 0.45 ? (hash01(seed * 99) < 0.4 ? 2 : 1) : 0;
+    for (let q = 0; q < acCount; q++) {
+      let ax = cx + (hash01(seed * (103 + q * 7)) - 0.5) * fw * 0.55;
+      let az = cz + (hash01(seed * (109 + q * 11)) - 0.5) * fd * 0.55;
+      if (!pointInRing(ring, ax, az)) {
+        ax = cx;
+        az = cz;
+      }
+      const g = new THREE.BoxGeometry(0.82, 0.55, 0.3);
+      g.translate(ax, y + 0.28, az);
+      pushGeom(solid, g, new THREE.Color(0x4a4d4c).convertSRGBToLinear());
+    }
+  }
+
+  /** Street-level shopfronts on road-facing edges: shutters, awnings, signs, glow, light pools. */
+  private pushShopfronts(ring: number[][], h: number, seed: number, solid: GeoBucket, lit: BasicBucket,
+    flick: BasicBucket, pool: BasicBucket): void {
+    if (h < 3.4) return;
+    let bays = 0;
+    for (let i = 0; i < ring.length && bays < 2; i++) {
+      const [x0, z0] = ring[i];
+      const [x1, z1] = ring[(i + 1) % ring.length];
+      const len = Math.hypot(x1 - x0, z1 - z0);
+      if (len < 4.5) continue;
+      const mx = (x0 + x1) / 2;
+      const mz = (z0 + z1) / 2;
+      if (this.streetDist(mx, mz) > 8) continue;
+      if (hash01(seed * 211 + i * 53) < 0.28) continue; // some walls stay plain
+      const dx = (x1 - x0) / len;
+      const dz = (z1 - z0) / len;
+      const nx = dz;
+      const nz = -dx;
+      const stops = len > 10 ? [0.3, 0.7] : [0.5];
+      for (const t of stops) {
+        if (bays >= 2) break;
+        bays++;
+        const sc = len * t;
+        const bx = x0 + dx * sc;
+        const bz = z0 + dz * sc;
+        const tIdx = Math.round(sc * 10);
+        // shutter / shop door
+        const shutCol = new THREE.Color(0x17151a).convertSRGBToLinear();
+        pushQuadSide(solid, [
+          [bx - dx * 0.7 + nx * 0.05, 0.1, bz - dz * 0.7 + nz * 0.05],
+          [bx + dx * 0.7 + nx * 0.05, 0.1, bz + dz * 0.7 + nz * 0.05],
+          [bx + dx * 0.7 + nx * 0.05, 2.4, bz + dz * 0.7 + nz * 0.05],
+          [bx - dx * 0.7 + nx * 0.05, 2.4, bz - dz * 0.7 + nz * 0.05],
+        ], nx, 0, nz, shutCol);
+        // lit shop interior
+        if (hash01(seed * 307 + i * 91 + tIdx) < 0.38) {
+          pushLitQuad(lit, bx, bz, dx, dz, nx, nz, 0.58, 1.2, 1.0, 0.07, srgb(0xffca8a, 1.6));
+        }
+        const aw = Math.min(2.6, len - 1.2);
+        if (aw >= 1.6 && h >= 3.6) {
+          // slanted awning + valance
+          const half = aw / 2;
+          const col = srgb(AWNING_COLORS[Math.floor(hash01(seed * 401 + i * 13 + tIdx) * AWNING_COLORS.length) % AWNING_COLORS.length], 0.75);
+          const w0 = [bx - dx * half + nx * 0.12, 2.5, bz - dz * half + nz * 0.12];
+          const w1 = [bx + dx * half + nx * 0.12, 2.5, bz + dz * half + nz * 0.12];
+          const o1 = [bx + dx * half + nx * 1.28, 2.14, bz + dz * half + nz * 1.28];
+          const o0 = [bx - dx * half + nx * 1.28, 2.14, bz - dz * half + nz * 1.28];
+          const an = Math.hypot(nx, 0.36, nz);
+          pushQuadSide(solid, [w0, w1, o1, o0], nx / an, 0.36 / an, nz / an, col);
+          pushQuadSide(solid, [o0, o1, [o1[0], 1.82, o1[2]], [o0[0], 1.82, o0[2]]], nx, 0, nz, col.clone().multiplyScalar(0.7));
+          // neon sign above
+          if (h >= 3.8 && hash01(seed * 419 + i * 17 + tIdx) < 0.42) {
+            const shw = Math.min(half + 0.7, len / 2 - 0.7);
+            const signCol = srgb(SIGN_COLORS[Math.floor(hash01(seed * 431 + tIdx + i) * SIGN_COLORS.length) % SIGN_COLORS.length], 2.6);
+            if (this.opts.emissiveFx !== false && hash01(seed * 433 + tIdx + i) < 0.3) {
+              // dying neon: occasional dropouts (aRand ≥ 0.5 → neon style)
+              pushLitQuad(flick, bx, bz, dx, dz, nx, nz, shw, 3.35, 0.26, 0.1,
+                signCol, 0.5 + hash01(seed * 443 + tIdx) * 0.5);
+            } else {
+              pushLitQuad(lit, bx, bz, dx, dz, nx, nz, shw, 3.35, 0.26, 0.1, signCol);
+            }
+            // a lit sign always casts light on the pavement below it
+            const pcx = bx + nx * 1.5;
+            const pcz = bz + nz * 1.5;
+            pushQuadFlat(pool, [
+              [pcx - dx * 1.2 - nx * 1.4, 0.06, pcz - dz * 1.2 - nz * 1.4],
+              [pcx + dx * 1.2 - nx * 1.4, 0.06, pcz + dz * 1.2 - nz * 1.4],
+              [pcx + dx * 1.2 + nx * 1.4, 0.06, pcz + dz * 1.2 + nz * 1.4],
+              [pcx - dx * 1.2 + nx * 1.4, 0.06, pcz - dz * 1.2 + nz * 1.4],
+            ], srgb(0x9a8050, 1.15));
+          } else if (hash01(seed * 523 + tIdx * 3 + i) < 0.35) {
+            // no sign: only some interiors spill a pool
+            const pcx = bx + nx * 1.5;
+            const pcz = bz + nz * 1.5;
+            pushQuadFlat(pool, [
+              [pcx - dx * 1.1 - nx * 1.3, 0.06, pcz - dz * 1.1 - nz * 1.3],
+              [pcx + dx * 1.1 - nx * 1.3, 0.06, pcz + dz * 1.1 - nz * 1.3],
+              [pcx + dx * 1.1 + nx * 1.3, 0.06, pcz + dz * 1.1 + nz * 1.3],
+              [pcx - dx * 1.1 + nx * 1.3, 0.06, pcz - dz * 1.1 + nz * 1.3],
+            ], srgb(0x8a7442, 1));
+          }
+        }
+      }
+    }
+  }
+
+  private buildRoadHash(): void {
+    for (const r of this.data.roads) {
+      const hw = (ROAD_WIDTH[r.k] ?? 5) / 2;
+      const p = r.p;
+      for (let i = 1; i < p.length; i++) {
+        const [x0, z0] = p[i - 1];
+        const [x1, z1] = p[i];
+        const seg: RoadSeg = [x0, z0, x1, z1, hw, r.i];
+        const cx0 = Math.floor(Math.min(x0, x1) / ROAD_CELL);
+        const cx1 = Math.floor(Math.max(x0, x1) / ROAD_CELL);
+        const cz0 = Math.floor(Math.min(z0, z1) / ROAD_CELL);
+        const cz1 = Math.floor(Math.max(z0, z1) / ROAD_CELL);
+        for (let cx = cx0; cx <= cx1; cx++) {
+          for (let cz = cz0; cz <= cz1; cz++) {
+            const k = `${cx},${cz}`;
+            const list = this.roadHash.get(k);
+            if (list) list.push(seg);
+            else this.roadHash.set(k, [seg]);
+          }
+        }
+      }
+    }
+  }
+
+  /** Distance from (x,z) to the nearest road segment (approximate, 3×3 cells). */
+  private streetDist(x: number, z: number): number {
+    let best = Infinity;
+    const cx = Math.floor(x / ROAD_CELL);
+    const cz = Math.floor(z / ROAD_CELL);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.roadHash.get(`${cx + dx},${cz + dz}`);
+        if (!list) continue;
+        for (const [x0, z0, x1, z1] of list) {
+          const [qx, qz] = closestOnSeg(x, z, x0, z0, x1, z1);
+          const d = Math.hypot(x - qx, z - qz);
+          if (d < best) best = d;
+        }
+      }
+    }
+    return best;
   }
 
   private addCollider(b: BuildingData): void {
@@ -254,7 +1179,12 @@ export class City {
       if (z < minZ) minZ = z;
       if (z > maxZ) maxZ = z;
     }
-    const col: RingCollider = { ring: b.p, minX, maxX, minZ, maxZ };
+    this.addRingCollider(b.p, minX, maxX, minZ, maxZ);
+  }
+
+  /** Register a polygon collider (building footprint or kios rect) in the spatial hash. */
+  private addRingCollider(ring: number[][], minX: number, maxX: number, minZ: number, maxZ: number): void {
+    const col: RingCollider = { ring, minX, maxX, minZ, maxZ };
     for (let cx = Math.floor(minX / COLLIDE_CELL); cx <= Math.floor(maxX / COLLIDE_CELL); cx++) {
       for (let cz = Math.floor(minZ / COLLIDE_CELL); cz <= Math.floor(maxZ / COLLIDE_CELL); cz++) {
         const k = `${cx},${cz}`;
@@ -262,6 +1192,37 @@ export class City {
         if (list) list.push(col);
         else this.colliders.set(k, [col]);
       }
+    }
+  }
+
+  /** Instanced street props: trees, curb litter, kios stalls, rooftop extras. */
+  private buildProps(): void {
+    const ctx: PropsContext = {
+      rand: (n) => hash01(Math.round(Math.abs(n)) * 7919 + 17),
+      curbH: CURB_H,
+      sidewalkW: SIDEWALK_W,
+      roadProbe: (x, z, exclude) => this.roadProbe(x, z, exclude),
+      addRectCollider: (ring, minX, maxX, minZ, maxZ) => this.addRingCollider(ring, minX, maxX, minZ, maxZ),
+      roofSpots: this.roofSpots,
+      lamps: this.lamps,
+      emissiveFx: this.opts.emissiveFx !== false,
+    };
+    this.props = buildProps(this.data.roads, ctx);
+    this.group.add(this.props.group);
+    if (this.opts.simready !== false) {
+      this.simReady = buildSimReady(this.data.roads, {
+        rand: (n) => hash01(Math.round(Math.abs(n)) * 104729 + 31),
+        curbH: CURB_H,
+        sidewalkW: SIDEWALK_W,
+        roadProbe: (x, z, exclude) => this.roadProbe(x, z, exclude),
+        addRectCollider: (ring, minX, maxX, minZ, maxZ) => this.addRingCollider(ring, minX, maxX, minZ, maxZ),
+        lamps: this.lamps,
+        emissiveFx: this.opts.emissiveFx !== false,
+      }, {
+        dyn: this.opts.nodyn !== true,
+        onKnock: this.opts.onSimKnock,
+      });
+      this.group.add(this.simReady.group);
     }
   }
 
@@ -327,12 +1288,22 @@ export class City {
     if (poleGeos.length) {
       const merged = mergeGeometries(poleGeos, false);
       poleGeos.forEach((g) => g.dispose());
-      if (merged) this.group.add(new THREE.Mesh(merged, new THREE.MeshLambertMaterial({ color: 0x14161a })));
+      if (merged) {
+        const poles = new THREE.Mesh(merged, new THREE.MeshStandardMaterial({ color: 0x3a3d42, roughness: 0.55, metalness: 0.6 }));
+        poles.castShadow = true;
+        this.group.add(poles);
+      }
     }
     if (headGeos.length) {
       const merged = mergeGeometries(headGeos, false);
       headGeos.forEach((g) => g.dispose());
-      if (merged) this.group.add(new THREE.Mesh(merged, new THREE.MeshBasicMaterial({ color: 0xffd9a0 })));
+      if (merged) {
+        // HDR emissive: lamp heads exceed 1.0 so HDR bloom picks them up
+        // sodium-vapor amber, HDR so bloom catches it
+        const heads = new THREE.Mesh(merged, new THREE.MeshBasicMaterial({ color: new THREE.Color(3.0, 1.9, 0.72) }));
+        heads.renderOrder = 1;
+        this.group.add(heads);
+      }
     }
     if (poolGeos.length) {
       const merged = mergeGeometries(poolGeos, false);
@@ -341,7 +1312,7 @@ export class City {
         this.group.add(new THREE.Mesh(
           merged,
           new THREE.MeshBasicMaterial({
-            color: 0x9c7f46, transparent: true, opacity: 0.17,
+            color: 0xd99a4a, transparent: true, opacity: 0.30,
             blending: THREE.AdditiveBlending, depthWrite: false,
           }),
         ));
@@ -349,34 +1320,7 @@ export class City {
     }
   }
 
-  private buildSky(): void {
-    const starCount = 700;
-    const pos = new Float32Array(starCount * 3);
-    for (let i = 0; i < starCount; i++) {
-      const az = Math.random() * Math.PI * 2;
-      const el = Math.random() * Math.PI * 0.48;
-      const r = 1300;
-      pos[i * 3] = Math.cos(az) * Math.cos(el) * r;
-      pos[i * 3 + 1] = Math.sin(el) * r + 40;
-      pos[i * 3 + 2] = Math.sin(az) * Math.cos(el) * r;
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    const stars = new THREE.Points(g, new THREE.PointsMaterial({
-      color: 0x9fb4d8, size: 1.8, sizeAttenuation: false, transparent: true, opacity: 0.65, fog: false,
-    }));
-    this.group.add(stars);
-
-    const moon = new THREE.Mesh(
-      new THREE.CircleGeometry(26, 24),
-      new THREE.MeshBasicMaterial({ color: 0xdfe6ee, fog: false }),
-    );
-    moon.position.set(-360, 430, -980);
-    moon.lookAt(0, 0, 0);
-    this.group.add(moon);
-  }
-
-  /** Collision against building footprints; returns the push vector to apply. */
+  /** Collision against buildings + curbs; returns the push vector to apply. */
   collide(x: number, z: number, r: number): { px: number; pz: number } | null {
     const cx = Math.floor(x / COLLIDE_CELL);
     const cz = Math.floor(z / COLLIDE_CELL);
@@ -414,7 +1358,7 @@ export class City {
         }
       }
     }
-    return null;
+    return this.curbCollide(x, z, r);
   }
 
   roadNameAt(x: number, z: number, maxDist = 22): string {
@@ -439,9 +1383,12 @@ export class City {
   }
 
   /** Assign the pooled point lights to the nearest working street lamps. */
-  update(dt: number, px: number, pz: number): void {
+  update(dt: number, px: number, pz: number, vx = 0, vz = 0): void {
     this.lightTimer -= dt;
     this.flickerPhase += dt * 30;
+    this.flickerTime.value += dt;
+    if (this.props) this.props.update(this.flickerTime.value);
+    this.simReady?.update(dt, px, pz, vx, vz, this.flickerTime.value);
     if (this.lightTimer > 0) return;
     this.lightTimer = 0.4;
 
@@ -468,12 +1415,41 @@ export class City {
         continue;
       }
       light.position.set(sel.l.x, 5.2, sel.l.z);
-      let intensity = 4.5;
+      let intensity = 135;
       if (sel.l.flicker) {
         const f = Math.sin(this.flickerPhase * (0.7 + (sel.l.x % 1))) * Math.sin(this.flickerPhase * 2.3);
-        intensity = f > -0.2 ? 4.5 : 0.15;
+        intensity = f > -0.2 ? 135 : 2;
       }
       light.intensity = intensity;
     }
+  }
+
+  /** "Breathing road" boost during mid-ride anomaly events (fogBoost pattern). */
+  setDisplacementBoost(boost: number, time: number): void {
+    this.roadDisp?.setBoost(boost, time);
+  }
+
+  /** kembalikan prop simready dinamis (kerucut/kardus/karung) ke posisi awal */
+  resetSimReady(): void {
+    this.simReady?.reset();
+  }
+
+  /** Lamps near (x,z), nearest first — used by the volumetric glow pool. */
+  nearbyLamps(x: number, z: number, max = 12): Lamp[] {
+    const cx = Math.floor(x / 40);
+    const cz = Math.floor(z / 40);
+    const near: { l: Lamp; d: number }[] = [];
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.lampHash.get(`${cx + dx},${cz + dz}`);
+        if (!list) continue;
+        for (const idx of list) {
+          const l = this.lamps[idx];
+          near.push({ l, d: (l.x - x) * (l.x - x) + (l.z - z) * (l.z - z) });
+        }
+      }
+    }
+    near.sort((a, b) => a.d - b.d);
+    return near.slice(0, max).map((n) => n.l);
   }
 }

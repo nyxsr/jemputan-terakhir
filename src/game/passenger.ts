@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { SSS_ANOMALY, SSS_NORMAL, applySkinSSS } from '../render/sss';
 import type { Rng } from '../rng';
 
 export type PassengerLook =
@@ -108,7 +109,13 @@ export class PassengerRig {
     const jacket = JACKETS[Math.floor(rng() * JACKETS.length) % JACKETS.length];
     const pants = '#1d2330';
 
-    const mat = (c: string): THREE.Material => new THREE.MeshLambertMaterial({ color: c });
+    const sss = look === 'normal' ? SSS_NORMAL : SSS_ANOMALY;
+    const mat = (c: string): THREE.Material => new THREE.MeshStandardMaterial({ color: c, roughness: 0.88, metalness: 0.0 });
+    const skinMat = (c: string): THREE.MeshStandardMaterial => {
+      const sm = new THREE.MeshStandardMaterial({ color: c, roughness: 0.72, metalness: 0.0 });
+      applySkinSSS(sm, sss);
+      return sm;
+    };
     const black = (): THREE.Material => new THREE.MeshBasicMaterial({ color: 0x000000, fog: false });
     const m = look === 'silhouette' ? black : mat;
 
@@ -137,10 +144,10 @@ export class PassengerRig {
 
     // ---- head: skin sides, hair top/back, painted face front (−z) ----
     const headMats: THREE.Material[] = [
-      m(skin),            // +x (right cheek)
-      m(skin),            // −x
+      look === 'silhouette' ? m(skin) : skinMat(skin), // +x (right cheek)
+      look === 'silhouette' ? m(skin) : skinMat(skin), // −x
       m(hair),            // +y hair
-      m(skin),            // −y jaw
+      look === 'silhouette' ? m(skin) : skinMat(skin), // −y jaw
       m(hair),            // +z back of head
       look === 'silhouette' ? black() : faceMat, // −z FACE
     ];
@@ -149,12 +156,12 @@ export class PassengerRig {
     this.head.position.y = this.baseHeadY;
     this.group.add(this.head);
     // neck
-    const neck = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 0.08), m(skin));
+    const neck = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 0.08), look === 'silhouette' ? m(skin) : skinMat(skin));
     neck.position.y = 1.42;
     this.group.add(neck);
     // ears
     for (const sx of [-0.105, 0.105]) {
-      const ear = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.06, 0.04), m(skin));
+      const ear = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.06, 0.04), look === 'silhouette' ? m(skin) : skinMat(skin));
       ear.position.set(sx, this.baseHeadY - 0.01, 0);
       this.head.add(ear);
     }
@@ -180,7 +187,7 @@ export class PassengerRig {
       fore.position.set(sx * 0.22, 1.08, 0.14);
       fore.rotation.x = -0.35;
       this.group.add(fore);
-      const hand = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.075, 0.07), m(skin));
+      const hand = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.075, 0.07), look === 'silhouette' ? m(skin) : skinMat(skin));
       hand.position.set(sx * 0.21, 0.94, 0.2);
       this.group.add(hand);
     }

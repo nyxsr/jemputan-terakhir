@@ -23,20 +23,22 @@ export interface BikeHead {
 export function buildBikeHead(mirrorTexture: THREE.Texture): BikeHead {
   const group = new THREE.Group();
 
-  const matPanel = new THREE.MeshLambertMaterial({ color: 0x2e3238 });
-  const matPanelTop = new THREE.MeshLambertMaterial({ color: 0x41464e });
-  const matBody = new THREE.MeshLambertMaterial({ color: 0x15171a });
-  const matRed = new THREE.MeshLambertMaterial({ color: 0x8a1a20 });
-  const matDark = new THREE.MeshLambertMaterial({ color: 0x101216 });
-  const matGrip = new THREE.MeshLambertMaterial({ color: 0x191c22 });
-  const matHousing = new THREE.MeshLambertMaterial({ color: 0x14161a });
+  const std = (color: number, roughness: number, metalness: number): THREE.MeshStandardMaterial =>
+    new THREE.MeshStandardMaterial({ color, roughness, metalness });
+  const matPanel = std(0x2e3238, 0.42, 0.25);
+  const matPanelTop = std(0x41464e, 0.38, 0.3);
+  const matBody = std(0x15171a, 0.5, 0.15);
+  const matRed = std(0x8a1a20, 0.35, 0.1);
+  const matDark = std(0x101216, 0.6, 0.2);
+  const matGrip = std(0x191c22, 0.9, 0.0);
+  const matHousing = std(0x14161a, 0.45, 0.35);
   const matLens = new THREE.MeshBasicMaterial({ color: 0xfff3d8 });
   const matSignal = new THREE.MeshBasicMaterial({ color: 0xd98a1f });
-  const matCap = new THREE.MeshLambertMaterial({ color: 0x8a8f96 });
-  const matSticker = new THREE.MeshLambertMaterial({ color: 0xd9c98a });
-  const matMirrorRim = new THREE.MeshLambertMaterial({ color: 0x4a4f57 });
-  const matPhone = new THREE.MeshLambertMaterial({ color: 0x0d0f14 });
-  const matMount = new THREE.MeshLambertMaterial({ color: 0x232830 });
+  const matCap = std(0x8a8f96, 0.3, 0.8);
+  const matSticker = std(0xd9c98a, 0.7, 0.0);
+  const matMirrorRim = std(0x4a4f57, 0.35, 0.7);
+  const matPhone = std(0x0d0f14, 0.4, 0.2);
+  const matMount = std(0x232830, 0.5, 0.4);
 
   // ---- grips + brake levers (scooter bar ends visible either side of the panel) ----
   for (const sx of [-1, 1]) {

@@ -1,0 +1,13 @@
+{
+  "meshes": 1,
+  "tris": 5000,
+  "textures": [
+    "t_garbageBag_black_b01_alb.png",
+    "t_garbageBag_black_b01_nor.png",
+    "t_garbageBag_black_b01_orm.png"
+  ],
+  "skipped_instancers": 0,
+  "source": "sm_cleaning_garbageBag_b01_01.usda",
+  "decimated": 1,
+  "glb_bytes": 199564
+}

@@ -1,5 +1,6 @@
 export class Input {
   private readonly keys = new Set<string>();
+  private readonly forced = new Set<string>();
   private tabFlag = false;
   private escFlag = false;
   private fHoldTime = 0;
@@ -19,7 +20,12 @@ export class Input {
   }
 
   isDown(code: string): boolean {
-    return this.keys.has(code);
+    return this.keys.has(code) || this.forced.has(code);
+  }
+
+  /** dev helper: hold a key without a keyboard (headless screenshots) */
+  force(code: string): void {
+    this.forced.add(code);
   }
 
   consumeTab(): boolean {

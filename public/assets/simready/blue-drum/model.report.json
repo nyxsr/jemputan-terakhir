@@ -1,0 +1,13 @@
+{
+  "meshes": 1,
+  "tris": 12000,
+  "textures": [
+    "T_Plastic_Blue_A_Albedo.png",
+    "T_Plastic_Blue_A_Normal.png",
+    "T_Plastic_Blue_A_ORM.png"
+  ],
+  "skipped_instancers": 0,
+  "source": "sm_drum_plastic_blue_a01_01.usd",
+  "decimated": 1,
+  "glb_bytes": 436168
+}

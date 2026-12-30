@@ -1,0 +1,13 @@
+{
+  "meshes": 1,
+  "tris": 9000,
+  "textures": [
+    "T_Wood_Recycled_A1_Albedo.png",
+    "T_Wood_Recycled_A1_Normal.png",
+    "T_Wood_Recycled_A1_ORM.png"
+  ],
+  "skipped_instancers": 0,
+  "source": "sm_pallet_wood_recycled_a05_01.usd",
+  "decimated": 1,
+  "glb_bytes": 447240
+}

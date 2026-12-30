@@ -1,0 +1,13 @@
+{
+  "meshes": 1,
+  "tris": 4000,
+  "textures": [
+    "t_trafficCone_18inch_orange_a01_alb.png",
+    "t_trafficCone_18inch_orange_a01_nor.png",
+    "t_trafficCone_18inch_orange_a01_orm.png"
+  ],
+  "skipped_instancers": 0,
+  "source": "sm_construction_trafficCone_18inch_a01_01.usda",
+  "decimated": 1,
+  "glb_bytes": 180992
+}

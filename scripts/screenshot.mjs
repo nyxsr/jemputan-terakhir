@@ -55,6 +55,13 @@ ws.onmessage = (ev) => {
     pending.get(msg.id)(msg);
     pending.delete(msg.id);
   }
+  if (msg.method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(msg.params.type)) {
+    const text = msg.params.args.map((a) => a.value ?? a.description ?? '').join(' ');
+    console.error(`[console.${msg.params.type}]`, text.slice(0, 400));
+  }
+  if (msg.method === 'Log.entryAdded') {
+    console.error(`[log.${msg.params.entry.level}]`, String(msg.params.entry.text).slice(0, 400));
+  }
 };
 function send(method, params = {}) {
   const id = ++msgId;
@@ -68,6 +75,8 @@ function send(method, params = {}) {
 }
 
 await send('Page.enable');
+await send('Log.enable');
+await send('Runtime.enable');
 await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
 await send('Page.navigate', { url });
 await sleep(waitSec * 1000);
