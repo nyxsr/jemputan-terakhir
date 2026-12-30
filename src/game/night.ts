@@ -1,8 +1,7 @@
 import * as THREE from 'three';
 import type { AudioSynth } from '../audio/synth';
 import { ECO, NIGHT, NIGHTS, PLAYER, type NightCfg } from '../constants';
-import { tellReveal } from './chatScripts';
-import { PRESET_REPLIES, type ChatStep } from './chatScripts';
+import { tellReveal, type ChatChoice, type ChatScene, type ChatStep } from './chatScripts';
 import type { Ambient } from './ambient';
 import { BegalChase, BEGAL_ESCAPE_DISTANCE } from './begal';
 import { Wallet } from './economy';
@@ -109,7 +108,9 @@ export class NightController {
   private chatQueue: ChatStep[] = [];
   private chatTimer = 0;
   private chatTick = 0;
-  private repliesPending = false;
+  private chatTyping: Extract<ChatStep, { type: 'typing' }> | null = null;
+  private pendingReplies: ChatChoice[] = [];
+  private activeReplies: ChatChoice[] = [];
   private notice: { text: string; t: number } | null = null;
   private hintTimer = 0;
   private hintKey = '';
@@ -177,7 +178,7 @@ export class NightController {
     this.beacon.visible = false;
     d.scene.add(this.beacon);
 
-    this.d.phone.onReply((id) => this.handleReply(id));
+    this.d.phone.onReply((choice) => this.handleReply(choice));
   }
 
   // ---------- lifecycle ----------
@@ -212,6 +213,7 @@ export class NightController {
   }
 
   private toResolved(delay: number = NIGHT.betweenOrdersSec): void {
+    this.stopChat();
     this.phase = 'resolved';
     this.phaseT = delay;
     this.deadlineActive = false;
@@ -238,6 +240,7 @@ export class NightController {
   }
 
   private finishNight(ending = false): void {
+    this.stopChat();
     this.phase = 'done';
     this.begal.clear();
     this.d.hud.prompt(null);
@@ -270,7 +273,7 @@ export class NightController {
     this.d.phone.showAccepted(plan.def, { onCancel: () => this.cancelOrder() });
     this.d.phone.setRoute(plan.routeToPickup, plan.def.pickup, null);
     this.setBeacon(plan.def.pickup);
-    this.queueSteps(plan.script.onAccept);
+    this.queueChat(plan.script.pickup);
     this.d.audio.notif();
   }
 
@@ -332,6 +335,7 @@ export class NightController {
     const plan = this.current();
     if (!plan) return;
     const anom = plan.def.kind === 'anom';
+    this.stopChat();
     this.phase = 'dismounting';
     this.phaseT = 1.1;
     if (!anom) {
@@ -363,6 +367,7 @@ export class NightController {
   private async begalScare(): Promise<void> {
     const attacker = this.begal.activeModel;
     if (!attacker) return;
+    this.stopChat();
     this.phase = 'scared';
     this.caughtByBegal = true;
     this.wallet.lives = 0;
@@ -396,7 +401,7 @@ export class NightController {
     this.d.audio.droneSet(0.15 + this.escalate * 0.55);
     this.d.audio.whisper();
     this.fogTimer = 6;
-    if (this.rng() < 0.3) this.d.phone.addSys('…');
+    if (this.rng() < 0.3) this.chatQueue.push({ type: 'sys', text: '…' });
     if (this.hintKey !== 'drop') {
       this.hintTimer = 6;
       this.hintKey = 'drop';
@@ -425,6 +430,7 @@ export class NightController {
     }
     this.boardingFrom = { x: plan.def.pickup.x, z: plan.def.pickup.z };
     this.boardingT = 0;
+    this.stopChat();
     this.phase = 'boarding';
     this.stare = 0;
     this.escalate = 0;
@@ -441,49 +447,66 @@ export class NightController {
   }
 
   // ---------- chat ----------
-  private queueSteps(steps: ChatStep[]): void {
-    this.chatQueue.push(...steps);
+  private queueChat(scene: ChatScene): void {
+    this.chatQueue.push(...scene.steps);
+    this.pendingReplies = scene.choices;
   }
 
-  private handleReply(id: string): void {
-    const plan = this.current();
-    if (!plan) return;
-    const label = PRESET_REPLIES.find((r) => r.id === id)?.label ?? '';
-    this.d.phone.addMsg('you', label);
+  private stopChat(): void {
+    this.chatQueue.length = 0;
+    this.chatTimer = 0;
+    this.chatTick = 0;
+    this.chatTyping = null;
+    this.pendingReplies = [];
+    this.activeReplies = [];
+    this.d.phone.removeTyping();
     this.d.phone.consumeReplies();
-    this.queueSteps(plan.script.replies[id] ?? []);
+  }
+
+  private handleReply(choice: ChatChoice): void {
+    if ((this.phase !== 'toPickup' && this.phase !== 'delivery') || !this.activeReplies.includes(choice)) return;
+    this.activeReplies = [];
+    this.d.phone.consumeReplies();
+    this.d.phone.addMsg('you', choice.label);
+    this.queueChat(choice.response);
   }
 
   private stepChat(dt: number): void {
-    if (this.chatQueue.length === 0) {
-      if (this.repliesPending) {
-        this.repliesPending = false;
-        this.d.phone.offerReplies();
-      }
-      return;
-    }
     if (this.chatTimer > 0) {
       this.chatTimer -= dt;
-      const s = this.chatQueue[0];
-      if (s.type === 'typing') {
+      if (this.chatTimer > 0 && this.chatTyping && !this.chatTyping.silent) {
         this.chatTick -= dt;
         if (this.chatTick <= 0) {
           this.chatTick = 0.3;
           this.d.audio.typingTick();
         }
       }
+      if (this.chatTimer > 0) return;
+      if (this.chatTyping) {
+        this.chatTyping = null;
+        this.d.phone.removeTyping();
+      }
+    }
+
+    const s = this.chatQueue.shift();
+    if (!s) {
+      if (this.pendingReplies.length > 0) {
+        this.activeReplies = this.pendingReplies;
+        this.pendingReplies = [];
+        this.d.phone.offerReplies(this.activeReplies);
+      }
       return;
     }
-    const s = this.chatQueue.shift()!;
     if (s.type === 'msg') {
       this.d.phone.addMsg('cust', s.text);
       this.d.audio.chatBlip();
-      this.chatTimer = 0.6 + s.text.length * 0.022;
+      this.chatTimer = Math.min(1.1, 0.25 + s.text.length * 0.013);
     } else if (s.type === 'sys') {
       this.d.phone.addSys(s.text);
       this.chatTimer = 1.4;
     } else if (s.type === 'typing') {
       this.d.phone.showTyping();
+      this.chatTyping = s;
       this.chatTimer = s.dur;
       this.chatTick = 0.3;
     } else {
@@ -572,7 +595,6 @@ export class NightController {
         break;
       }
       case 'boarding': {
-        this.stepChat(dt);
         if (this.rig) {
           this.boardingT = Math.min(1, this.boardingT + dt / 1.5);
           const seat = this.seatWorld(0, this.rig.look === 'tall' ? 0.86 : 0.75);
@@ -599,8 +621,7 @@ export class NightController {
               this.d.phone.revealDestination(p2.def);
               this.d.phone.setRoute(p2.routeToDest, null, p2.def.dest);
               this.setBeacon(p2.def.dest);
-              this.queueSteps(p2.script.onSeated);
-              this.repliesPending = true;
+              this.queueChat(p2.script.ride);
               this.hintTimer = 6;
               this.hintKey = 'look';
               this.stare = 0;
@@ -764,6 +785,7 @@ export class NightController {
   }
 
   dispose(): void {
+    this.stopChat();
     this.begal.clear();
     this.d.hud.prompt(null);
     this.cleanupPassenger();

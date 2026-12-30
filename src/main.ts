@@ -14,6 +14,7 @@ import { PhoneUI } from './ui/phone';
 import { Screens, type NightStats } from './ui/screens';
 import type { ArchId } from './types';
 import { City } from './world/city';
+import { BRAGA_PENDEK_WAY } from './world/braga';
 import { loadCityData } from './world/cityData';
 import { buildGraph, pathPoints, routePath, snapNode } from './world/graph';
 import { NightBenchmark } from './game/benchmark';
@@ -53,6 +54,10 @@ async function boot(loading: BootScreen): Promise<void> {
   const phone = new PhoneUI(document.getElementById('phone')!);
   const screens = new Screens();
   const data = await loadCityData();
+  const bragaRoad = params.get('benchmark') === 'braga'
+    ? data.roads.find((road) => road.i === BRAGA_PENDEK_WAY && road.p.length >= 2)
+    : undefined;
+  const benchmarkFrames = bragaRoad ? 600 : 280;
   if (!data.roads.length) {
     loading.fail('Data peta Bandung kosong.');
     return;
@@ -105,6 +110,7 @@ async function boot(loading: BootScreen): Promise<void> {
     sidewalks: !params.has('nosidewalk'),
     spatial: !params.has('nospatial'),
     occlusion: params.has('occlusion'),
+    braga: !params.has('nobraga'),
     props: !params.has('noinst'),
     displacement: !params.has('nodisp'),
     emissiveFx: !params.has('noemissive'),
@@ -120,21 +126,29 @@ async function boot(loading: BootScreen): Promise<void> {
   const spawnSnap = snapNode(graph, 0, 0, 150) ?? 0;
   const spawnNode = graph.nodes[spawnSnap];
   const spawn = { x: spawnNode.x, z: spawnNode.z };
-  const tp = params.get('tp'); // dev helper: &tp=x,z — teleport spawn (inspeksi dunia)
+  let spawnYaw = 0;
+  const tp = params.get('tp'); // dev helper: &tp=x,z,yawDegrees
   if (tp) {
-    const [tx, tz] = tp.split(',').map(Number);
+    const [tx, tz, yaw] = tp.split(',').map(Number);
     if (Number.isFinite(tx) && Number.isFinite(tz)) {
       spawn.x = tx;
       spawn.z = tz;
+      if (Number.isFinite(yaw)) spawnYaw = THREE.MathUtils.degToRad(yaw);
     }
   }
+  if (bragaRoad) {
+    const [[x, z], [nextX, nextZ]] = bragaRoad.p;
+    Object.assign(spawn, { x, z });
+    spawnYaw = Math.atan2(x - nextX, z - nextZ);
+  }
 
-  const bike = new Bike(spawn.x, spawn.z, 0, window.innerWidth / window.innerHeight);
+  const bike = new Bike(spawn.x, spawn.z, spawnYaw, window.innerWidth / window.innerHeight);
   scene.add(bike.group);
-  const workSite = benchmark ? city.nearestWorkSite(spawn.x, spawn.z) : undefined;
+  const workSite = benchmark && !bragaRoad ? city.nearestWorkSite(spawn.x, spawn.z) : undefined;
   const workNode = workSite ? snapNode(graph, workSite.x, workSite.z, 60) : null;
   const route = workNode !== null ? routePath(graph, workNode, spawnSnap) : null;
-  const benchmarkDrive = route && route.length >= 2 ? new NightBenchmark(pathPoints(graph, route)) : null;
+  const benchmarkPath = bragaRoad?.p.map(([x, z]) => ({ x, z })) ?? (route ? pathPoints(graph, route) : []);
+  const benchmarkDrive = benchmarkPath.length >= 2 ? new NightBenchmark(benchmarkPath) : null;
 
   const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 1400);
   camera.rotation.order = 'YXZ';
@@ -253,7 +267,7 @@ async function boot(loading: BootScreen): Promise<void> {
     currentNight = Math.max(1, Math.min(NIGHT_COUNT, n));
     audio.unlock();
     phone.open();
-    bike.reset(spawn.x, spawn.z, 0, city.groundHeightAt(spawn.x, spawn.z));
+    bike.reset(spawn.x, spawn.z, spawnYaw, city.groundHeightAt(spawn.x, spawn.z));
     city.resetSimReady(); // kerucut/kardus/karung kembali ke tempat semula
     state = 'playing';
     if (withInterlude) {
@@ -357,7 +371,7 @@ async function boot(loading: BootScreen): Promise<void> {
       triangles: Math.round(benchmarkTotals.triangles / Math.max(1, benchmarkTotals.frames - 100)),
       cpuMs: Number((benchmarkTotals.renderMs / Math.max(1, benchmarkTotals.frames - 100)).toFixed(2)),
       x: Math.round(bike.pos.x), z: Math.round(bike.pos.z), phase: night.debugPhase,
-      route: benchmarkDrive ? 'work-site-to-spawn' : 'pickup',
+      route: bragaRoad ? 'braga-pendek' : benchmarkDrive ? 'work-site-to-spawn' : 'pickup',
       simulatedMeters: Math.round(benchmarkDrive?.distance ?? 0),
     }),
   });
@@ -390,7 +404,7 @@ async function boot(loading: BootScreen): Promise<void> {
     }
 
     if (state === 'playing' && !night.fatalScareActive) {
-      if (AUTOTEST || benchmark) {
+      if (AUTOTEST || (benchmark && !bragaRoad)) {
         const o = night.debugOrder;
         if (night.debugPhase === 'popup') {
           if (o && !o.final && (FINAL_PREVIEW || (WANT_ANOM && o.arch !== WANT_ANOM))) night.debugReject();
@@ -404,10 +418,12 @@ async function boot(loading: BootScreen): Promise<void> {
           bike.pos.z = o.dest.z;
         }
       }
-      if (benchmarkDrive && benchmarkTotals.frames < 280 && night.debugPhase === 'delivery') {
+      const driveBenchmark = bragaRoad ? benchmarkTotals.frames >= 100 : night.debugPhase === 'delivery';
+      if (benchmarkDrive && benchmarkTotals.frames < benchmarkFrames && driveBenchmark) {
         benchmarkDrive.advance(bike, dt);
       }
-      const lookBack = input.isDown('KeyE') || LOOK || (benchmark && benchmarkTotals.frames >= 235 && benchmarkTotals.frames < 265);
+      const lookBack = input.isDown('KeyE') || LOOK
+        || (benchmark && !bragaRoad && benchmarkTotals.frames >= 235 && benchmarkTotals.frames < 265);
       bike.setLookBack(lookBack, dt);
       const fHold = input.updateFHold(dt);
       const hit = bike.update(dt, input, city);
@@ -477,7 +493,7 @@ async function boot(loading: BootScreen): Promise<void> {
 
     debugTimer -= dt;
     fps = fps * 0.95 + (1 / Math.max(rawDt, 1e-4)) * 0.05;
-    if (benchmark && benchmarkTotals.frames < 280) {
+    if (benchmark && benchmarkTotals.frames < benchmarkFrames) {
       benchmarkTotals.frames++;
       if (benchmarkTotals.frames > 100) {
         benchmarkTotals.calls += renderer.info.render.calls;

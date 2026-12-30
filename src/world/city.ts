@@ -3,12 +3,13 @@ import { CityOcclusion } from './occlusion';
 import { addSpatialMesh, renderCell } from './spatial';
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import type { BuildingData, CityData } from '../types';
+import type { BuildingData, CityData, RoadData } from '../types';
 import { applyDetailLayer, makeAsphalt, makeConcrete, makeDetailTexture, makeFacadeNormal, makeRoofTiles } from '../render/textures';
 import { applyRoadDisplacement, type RoadDisplacement } from '../render/displace';
 import { buildProps, type PropsContext } from './props';
 import { buildSimReady, type SimReadyWorld } from './simready';
 import { worldBounds, type WorldBounds } from '../geo';
+import { BRAGA_PENDEK_WAY, bragaBuilding, detailBragaBuilding, furnishBraga, makeBragaPaving, makeBragaSigns, type BragaSign } from './braga';
 
 const ROAD_WIDTH: Record<string, number> = {
   motorway: 10, motorway_link: 6, trunk: 9, trunk_link: 6,
@@ -92,6 +93,7 @@ export interface CityOptions {
   simready?: boolean;     // default true — NVIDIA SimReady props (kerucut, kardus, motor parkir, floodlight)
   spatial?: boolean;
   occlusion?: boolean;
+  braga?: boolean;
   nodyn?: boolean;        // default false — &nodyn: matikan fisika massa prop simready
   onSimKnock?: (intensity01: number) => void; // prop simready ketabrak (audio)
 }
@@ -328,6 +330,7 @@ export class City {
   readonly group = new THREE.Group();
   private readonly lamps: Lamp[] = [];
   private readonly staticBake: StreetLightBake;
+  private readonly bragaRoad: RoadData | undefined;
   private bakedLighting = false;
   private readonly occlusion = new CityOcclusion();
   private readonly occlusionMeshes: THREE.Mesh[] = [];
@@ -348,7 +351,7 @@ export class City {
   private sidewalkTex: ReturnType<typeof makeConcrete> | null = null;
   private roofTiles: ReturnType<typeof makeRoofTiles> | null = null;
   private detailTex: THREE.Texture | null = null;
-  private roadDisp: RoadDisplacement | null = null;
+  private readonly roadDisplacements: RoadDisplacement[] = [];
   private readonly flickerTime = { value: 0 };
   readonly roofSpots: { x: number; z: number; y: number }[] = [];
   props: { group: THREE.Group; update(time: number): void } | null = null;
@@ -360,6 +363,7 @@ export class City {
   constructor(private readonly data: CityData, private readonly opts: CityOptions = {}, defer = false) {
     this.bounds = worldBounds(data.meta);
     this.staticBake = new StreetLightBake(this.bounds);
+    this.bragaRoad = opts.braga === false ? undefined : data.roads.find((r) => r.i === BRAGA_PENDEK_WAY);
     if (!defer) {
       const work = this.generate();
       while (!work.next().done) { /* synchronous entry for tools and tests */ }
@@ -389,6 +393,9 @@ export class City {
     this.buildLamps();
     yield;
     if (this.opts.props !== false) this.buildProps();
+    if (this.bragaRoad && this.opts.sidewalks !== false && this.opts.props !== false) {
+      this.buildBragaFurniture(this.bragaRoad);
+    }
     if (this.opts.occlusion === true && this.opts.spatial !== false) {
       this.group.traverse((object) => {
         if (!(object instanceof THREE.Mesh) || object.castShadow) return;
@@ -473,10 +480,9 @@ export class City {
   }
 
   private buildRoads(): void {
-    const pos: number[] = [];
-    const col: number[] = [];
-    const nor: number[] = [];
-    const uv: number[] = [];
+    const roadVertices = () => ({ pos: [] as number[], col: [] as number[], nor: [] as number[], uv: [] as number[] });
+    const asphaltVertices = roadVertices();
+    const bragaVertices = roadVertices();
     const dashPos: number[] = [];
     const dashCol: number[] = [];
     const edgePos: number[] = [];
@@ -493,6 +499,8 @@ export class City {
     };
 
     for (const r of this.data.roads) {
+      const paved = r === this.bragaRoad;
+      const { pos, col, nor, uv } = paved ? bragaVertices : asphaltVertices;
       const w = ROAD_WIDTH[r.k] ?? 5;
       const shade = 0.9 + hash01(r.i) * 0.2;
       const cr = 0.33 * shade;
@@ -540,7 +548,7 @@ export class City {
           addSample((x0 + x1) / 2, (z0 + z1) / 2, r.n);
         }
 
-        if (DASHED.has(r.k)) {
+        if (!paved && DASHED.has(r.k)) {
           for (let d = 0; d + 2.6 < len; d += 8) {
             const t0 = d / len;
             const t1 = (d + 2.6) / len;
@@ -564,7 +572,7 @@ export class City {
         }
 
         // continuous white edge lines near the kerb (seperti referensi foto)
-        if (EDGE_LINES.has(r.k)) {
+        if (!paved && EDGE_LINES.has(r.k)) {
           const lw = 0.09;
           const eo = w / 2 - 0.38;
           for (const side of [1, -1]) {
@@ -586,13 +594,16 @@ export class City {
       }
     }
 
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-    g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
-    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    const roadGeometry = ({ pos, col, nor, uv }: ReturnType<typeof roadVertices>): THREE.BufferGeometry => {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geometry.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+      geometry.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+      geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+      return geometry;
+    };
     const asphalt = this.getAsphalt();
-    const road = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+    const road = new THREE.Mesh(roadGeometry(asphaltVertices), new THREE.MeshStandardMaterial({
       vertexColors: true,
       map: asphalt.map,
       normalMap: asphalt.normalMap,
@@ -603,10 +614,21 @@ export class City {
     }));
     const roadMat = road.material as THREE.MeshStandardMaterial;
     applyDetailLayer(roadMat, this.getDetailTex(), 26, 0.2);
-    if (this.opts.displacement !== false) this.roadDisp = applyRoadDisplacement(roadMat);
+    if (this.opts.displacement !== false) this.roadDisplacements.push(applyRoadDisplacement(roadMat));
     this.staticBake.apply(roadMat);
     road.receiveShadow = true;
     this.addStaticMesh(road, 1);
+    if (bragaVertices.pos.length) {
+      const paving = makeBragaPaving();
+      const material = new THREE.MeshStandardMaterial({
+        vertexColors: true, map: paving, bumpMap: paving, bumpScale: 0.075, roughness: 0.87,
+      });
+      if (this.opts.displacement !== false) this.roadDisplacements.push(applyRoadDisplacement(material));
+      this.staticBake.apply(material);
+      const braga = new THREE.Mesh(roadGeometry(bragaVertices), material);
+      braga.receiveShadow = true;
+      this.addStaticMesh(braga);
+    }
 
     if (dashPos.length > 0) {
       const gd = new THREE.BufferGeometry();
@@ -653,7 +675,9 @@ export class City {
       const w = ROAD_WIDTH[r.k] ?? 5;
       const hw = w / 2;
       const shade = 0.72 + hash01(r.i * 5 + 3) * 0.3;
-      const col: [number, number, number] = [0.5 * shade, 0.5 * shade, 0.53 * shade];
+      const col: [number, number, number] = r === this.bragaRoad
+        ? [0.66 * shade, 0.58 * shade, 0.46 * shade]
+        : [0.5 * shade, 0.5 * shade, 0.53 * shade];
       let s = 0;
       for (let i = 1; i < r.p.length; i++) {
         const [x0, z0] = r.p[i - 1];
@@ -696,6 +720,13 @@ export class City {
               [ix0, CURB_H, iz0], [ix1, CURB_H, iz1], [ox1, CURB_H, oz1], [ox0, CURB_H, oz0],
               [uA, vI], [uB, vI], [uB, vO], [uA, vO],
               0, 1, 0, col, side > 0);
+            if (r === this.bragaRoad) {
+              const guide = (x: number, z: number, offset: number): number[] =>
+                [x - dz * offset * side, CURB_H + 0.006, z + dx * offset * side];
+              quad(top,
+                guide(ix0, iz0, 0.58), guide(ix1, iz1, 0.58), guide(ix1, iz1, 0.83), guide(ix0, iz0, 0.83),
+                [uA, 0], [uB, 0], [uB, 0.1], [uA, 0.1], 0, 1, 0, [0.84, 0.59, 0.19], side > 0);
+            }
             const fc = col[0] * 0.85;
             quad(face,
               [ix0, 0, iz0], [ix1, 0, iz1], [ix1, CURB_H, iz1], [ix0, CURB_H, iz0],
@@ -793,6 +824,7 @@ export class City {
       pool: { pos: [], col: [] } as BasicBucket,
     });
     const cells = new Map<string, ReturnType<typeof makeCell>>();
+    const signs: BragaSign[] = [];
     let processed = 0;
     for (const b of this.data.buildings) {
       if (++processed % 128 === 0) yield;
@@ -814,11 +846,24 @@ export class City {
       }
       // shoelace-positive ring so the outward normal of edge A→B is (dz, -dx)
       const ring = area2 < 0 ? [...p].reverse() : p;
-      if (this.opts.occlusion === true && this.opts.spatial !== false) this.occlusion.addWalls(ring, b.h);
+      const braga = this.bragaRoad && bragaBuilding(this.bragaRoad, ring, p[0], b.h);
+      if (this.opts.occlusion === true && this.opts.spatial !== false) this.occlusion.addWalls(ring, braga?.height ?? b.h);
       const key = this.opts.spatial === false ? '' : renderCell((minX + maxX) / 2, (minZ + maxZ) / 2);
       let cell = cells.get(key);
       if (!cell) cells.set(key, cell = makeCell());
       const { wall, solid, lit, flick, roof, pool } = cell;
+      if (braga) {
+        const { height } = braga;
+        const paint = new THREE.Color(braga.wall);
+        for (const { x, z, dx, dz, length } of braga.edges) {
+          const x1 = x + dx * length, z1 = z + dz * length;
+          pushQuadSide(solid, [[x, 0, z], [x1, 0, z1], [x1, height, z1], [x, height, z]], dz, 0, -dx, paint);
+        }
+        this.pushRoof(ring, height, [paint.r, paint.g, paint.b], solid, roof);
+        detailBragaBuilding(braga, (geometry, hex) => pushGeom(solid, geometry, this.tmpColor.setHex(hex)), signs);
+        this.addCollider(b);
+        continue;
+      }
       const seed = this.buildingSeed(b);
       const tint = facadeTint(seed);
       const uOff = hash01(seed * 17 + 2) * TILE_W;
@@ -870,6 +915,8 @@ export class City {
         this.group.add(mesh);
       }
     }
+    const signMesh = makeBragaSigns(signs);
+    if (signMesh) this.addStaticMesh(signMesh);
   }
 
   private buildingSeed(b: BuildingData): number {
@@ -1251,6 +1298,7 @@ export class City {
       lamps: this.lamps,
       emissiveFx: this.opts.emissiveFx !== false,
       spatial: this.opts.spatial,
+      skipKiosRoad: this.bragaRoad?.i,
     };
     this.props = buildProps(this.data.roads, ctx);
     this.group.add(this.props.group);
@@ -1272,6 +1320,28 @@ export class City {
     }
   }
 
+  private buildBragaFurniture(road: RoadData): void {
+    const solid: GeoBucket = { pos: [], nor: [], col: [] };
+    furnishBraga(road, roadHalfWidth(road.k), CURB_H, (x, z, ring) => {
+      if (this.gapToOtherRoad(x, z, road.i) < 1.2 || this.collide(x, z, 1.1)) return false;
+      if (this.lamps.some((lamp) => Math.hypot(lamp.x - x, lamp.z - z) < 1.4)) return false;
+      const xs = ring.map(([px]) => px);
+      const zs = ring.map(([, pz]) => pz);
+      this.addRingCollider(ring, Math.min(...xs), Math.max(...xs), Math.min(...zs), Math.max(...zs));
+      return true;
+    }, (geometry, hex) => pushGeom(solid, geometry, this.tmpColor.setHex(hex)));
+    if (!solid.pos.length) return;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(solid.pos, 3));
+    geometry.setAttribute('normal', new THREE.Float32BufferAttribute(solid.nor, 3));
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(solid.col, 3));
+    const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 });
+    this.staticBake.apply(material);
+    const furniture = new THREE.Mesh(geometry, material);
+    furniture.castShadow = furniture.receiveShadow = true;
+    this.addStaticMesh(furniture);
+  }
+
   private buildLamps(): void {
     const poleGeos: THREE.BufferGeometry[] = [];
     const headGeos: THREE.BufferGeometry[] = [];
@@ -1279,6 +1349,7 @@ export class City {
 
     for (const r of this.data.roads) {
       if (!LAMPED.has(r.k)) continue;
+      const heritage = r === this.bragaRoad;
       const w = ROAD_WIDTH[r.k] ?? 5.5;
       let acc = hash01(r.i) * 30;
       let side = hash01(r.i * 7) < 0.5 ? 1 : -1;
@@ -1300,8 +1371,8 @@ export class City {
           const oz = dx * (w / 2 + 1.1) * side;
           const px = lx + ox;
           const pz = lz + oz;
-          const on = hash01(r.i * 131 + i * 17 + Math.round(acc)) < 0.3;
-          const flicker = on && hash01(r.i * 977 + Math.round(lx)) < 0.045;
+          const on = heritage || hash01(r.i * 131 + i * 17 + Math.round(acc)) < 0.3;
+          const flicker = on && !heritage && hash01(r.i * 977 + Math.round(lx)) < 0.045;
           const idx = this.lamps.length;
           this.lamps.push({ x: px, z: pz, on, flicker });
           const ck = `${Math.floor(px / 40)},${Math.floor(pz / 40)}`;
@@ -1309,19 +1380,30 @@ export class City {
           if (list) list.push(idx);
           else this.lampHash.set(ck, [idx]);
 
-          const pole = new THREE.BoxGeometry(0.14, 5.4, 0.14);
-          pole.translate(px, 2.7, pz);
+          const pole = new THREE.BoxGeometry(heritage ? 0.19 : 0.14, heritage ? 4.55 : 5.4, heritage ? 0.19 : 0.14);
+          pole.translate(px, heritage ? 2.275 : 2.7, pz);
           poleGeos.push(pole.toNonIndexed());
-          const hx = px - Math.sign(ox) * 0.75;
-          const hz = pz - Math.sign(oz) * 0.75;
+          const hx = heritage ? px : px - Math.sign(ox) * 0.75;
+          const hz = heritage ? pz : pz - Math.sign(oz) * 0.75;
+          if (heritage) {
+            const base = new THREE.BoxGeometry(0.32, 0.88, 0.32);
+            base.translate(px, 0.52, pz);
+            poleGeos.push(base.toNonIndexed());
+            const cap = new THREE.CylinderGeometry(0.06, 0.34, 0.23, 4);
+            cap.rotateY(Math.PI / 4).translate(px, 4.76, pz);
+            poleGeos.push(cap.toNonIndexed());
+          }
           if (on) {
-            const head = new THREE.BoxGeometry(0.55, 0.14, 0.28);
-            head.translate(hx, 5.32, hz);
+            const head = heritage ? new THREE.CylinderGeometry(0.23, 0.14, 0.36, 4)
+              : new THREE.BoxGeometry(0.55, 0.14, 0.28);
+            head.translate(hx, heritage ? 4.46 : 5.32, hz);
             headGeos.push(head.toNonIndexed());
-            const pool = new THREE.CircleGeometry(5.2, 14);
-            pool.rotateX(-Math.PI / 2);
-            pool.translate(hx, 0.08, hz);
-            poolGeos.push(pool.toNonIndexed());
+            if (!heritage) {
+              const pool = new THREE.CircleGeometry(5.2, 14);
+              pool.rotateX(-Math.PI / 2);
+              pool.translate(hx, 0.08, hz);
+              poolGeos.push(pool.toNonIndexed());
+            }
           } else {
             const head = new THREE.BoxGeometry(0.55, 0.14, 0.28);
             head.translate(hx, 5.32, hz);
@@ -1501,7 +1583,7 @@ export class City {
 
   /** "Breathing road" boost during mid-ride anomaly events (fogBoost pattern). */
   setDisplacementBoost(boost: number, time: number): void {
-    this.roadDisp?.setBoost(boost, time);
+    for (const displacement of this.roadDisplacements) displacement.setBoost(boost, time);
   }
 
   nearestWorkSite(x: number, z: number): { x: number; z: number } | undefined {

@@ -10,7 +10,9 @@ const runs = Number(process.argv[3] ?? 3);
 if (!Number.isInteger(runs) || runs < 1) throw new Error('Run count must be a positive integer');
 url.searchParams.set('skipmenu', '');
 url.searchParams.set('debug', '');
-if (!url.searchParams.has('legacy')) url.searchParams.set('benchmark', '');
+if (!url.searchParams.has('legacy') && !url.searchParams.has('benchmark')) url.searchParams.set('benchmark', '');
+const endFrame = url.searchParams.get('benchmark') === 'braga' ? 600 : 280;
+const samples = endFrame - 100;
 
 const profile = await mkdtemp(join(tmpdir(), 'jt-benchmark-'));
 const chrome = spawn(process.env.CHROME_BIN ?? (process.platform === 'darwin'
@@ -88,7 +90,7 @@ try {
             || (code === 'KeyE' && phase >= 240 && phase < 270);
           window.dispatchEvent(new KeyboardEvent(down ? 'keydown' : 'keyup', { code }));
         }
-        if (last !== undefined && phase >= 100 && phase < 280) window.jtProbe.frames.push(now - last);
+        if (last !== undefined && phase >= 100 && phase < ${endFrame}) window.jtProbe.frames.push(now - last);
         last = now;
       }
       callback(now);
@@ -99,7 +101,7 @@ try {
     errors.length = 0;
     await cdp('Page.navigate', { url: url.href });
     let result;
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < (endFrame === 600 ? 240 : 120); i++) {
       await delay(500);
       if (errors.length) throw new Error(errors.join('\n'));
       result = await evaluate(`window.jtProbe && {
@@ -111,9 +113,9 @@ try {
           return info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : null;
         })()
       }`);
-      if (result?.frames?.length === 180) break;
+      if (result?.frames?.length === samples) break;
     }
-    if (result?.frames?.length !== 180) throw new Error(`Benchmark timed out: ${result?.debug ?? 'game failed to boot'}`);
+    if (result?.frames?.length !== samples) throw new Error(`Benchmark timed out: ${result?.debug ?? 'game failed to boot'}`);
     console.log(JSON.stringify({
       run, url: url.href, readyMs: Math.round(result.readyMs), viewport: '960x540@1',
       medianMs: percentile(result.frames, 0.5), p95Ms: percentile(result.frames, 0.95),

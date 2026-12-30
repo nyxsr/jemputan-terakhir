@@ -1,5 +1,5 @@
 import type { CanvasTexture } from 'three';
-import { PRESET_REPLIES } from '../game/chatScripts';
+import type { ChatChoice } from '../game/chatScripts';
 import type { OrderPlan } from '../game/orders';
 import type { OrderDef, Vec2 } from '../types';
 import { MiniMap } from '../world/minimap';
@@ -18,6 +18,7 @@ interface AcceptedHandlers {
 export class PhoneUI {
   private readonly body: HTMLElement;
   private readonly chatList: HTMLElement;
+  private readonly chatTab: HTMLButtonElement;
   private readonly replyGrid: HTMLElement;
   private readonly mapCanvas: HTMLCanvasElement;
   private miniMap: MiniMap | null = null;
@@ -28,8 +29,7 @@ export class PhoneUI {
   private phoneFlip = 0;
   private popupEl: HTMLElement | null = null;
   private typingEl: HTMLElement | null = null;
-  private replyHandler: ((id: string) => void) | null = null;
-  private onReplyOffered: ((offered: boolean) => void) | null = null;
+  private replyHandler: ((choice: ChatChoice) => void) | null = null;
   /** dev/param helper: force one tab to stay active (e.g. '?maptab' screenshots) */
   stickyTab: 'order' | 'chat' | 'map' | null = null;
 
@@ -54,13 +54,13 @@ export class PhoneUI {
         <div class="map-meta"><span id="mapStreet">—</span><span id="mapEta"></span></div>
       </div>`;
     this.chatList = document.getElementById('chatList')!;
+    this.chatTab = root.querySelector<HTMLButtonElement>('[data-tab="chat"]')!;
     this.replyGrid = document.getElementById('replyGrid')!;
     this.mapCanvas = document.getElementById('miniMap') as HTMLCanvasElement;
 
     root.querySelectorAll('.phone-tabs button').forEach((b) => {
       b.addEventListener('click', () => this.openTab((b as HTMLElement).dataset.tab as 'order' | 'chat' | 'map'));
     });
-    this.renderReplies();
   }
 
   attachMap(miniMap: MiniMap): void {
@@ -92,9 +92,13 @@ export class PhoneUI {
     for (const t of ['order', 'chat', 'map'] as const) {
       document.getElementById(`tab-${t}`)!.classList.toggle('hidden', t !== target);
     }
+    if (target === 'chat') this.readChat();
   }
 
-  open(): void { this.root.classList.remove('hidden'); }
+  open(): void {
+    this.root.classList.remove('hidden');
+    if (this.chatTab.classList.contains('active')) this.readChat();
+  }
   close(): void { this.root.classList.add('hidden'); }
   get isOpen(): boolean { return !this.root.classList.contains('hidden'); }
   toggle(): void { this.isOpen ? this.close() : this.open(); }
@@ -203,43 +207,62 @@ export class PhoneUI {
 
   // ---- Chat ----
   clearChat(): void {
-    this.chatList.innerHTML = '';
-    this.renderReplies();
+    this.removeTyping();
+    this.chatList.replaceChildren();
+    this.consumeReplies();
+    this.setUnreadChat(false);
   }
 
-  private renderReplies(): void {
-    this.replyGrid.innerHTML = '';
-    for (const r of PRESET_REPLIES) {
+  onReply(handler: (choice: ChatChoice) => void): void {
+    this.replyHandler = handler;
+  }
+
+  offerReplies(choices: readonly ChatChoice[]): void {
+    this.consumeReplies();
+    for (const choice of choices) {
       const b = document.createElement('button');
       b.className = 'btn';
-      b.textContent = r.label;
-      b.disabled = true;
-      b.addEventListener('click', () => this.replyHandler?.(r.id));
+      b.textContent = choice.label;
+      b.addEventListener('click', () => this.replyHandler?.(choice));
       this.replyGrid.appendChild(b);
     }
-  }
-
-  onReply(handler: ((id: string) => void) | null, onOffered?: (offered: boolean) => void): void {
-    this.replyHandler = handler;
-    if (onOffered) this.onReplyOffered = onOffered;
-  }
-
-  offerReplies(): void {
-    this.replyGrid.querySelectorAll('button').forEach((b) => ((b as HTMLButtonElement).disabled = false));
-    this.onReplyOffered?.(true);
+    this.scrollToLatest();
+    this.markChatUpdate();
   }
 
   consumeReplies(): void {
-    this.replyGrid.querySelectorAll('button').forEach((b) => ((b as HTMLButtonElement).disabled = true));
+    this.replyGrid.replaceChildren();
+  }
+
+  private markChatUpdate(): void {
+    if (!this.isOpen || !this.chatTab.classList.contains('active')) this.setUnreadChat(true);
+  }
+
+  private readChat(): void {
+    this.setUnreadChat(false);
+    this.scrollToLatest();
+  }
+
+  private scrollToLatest(): void {
+    this.chatList.scrollTop = this.chatList.scrollHeight;
+  }
+
+  private setUnreadChat(unread: boolean): void {
+    this.chatTab.textContent = unread ? 'CHAT •' : 'CHAT';
+    this.chatTab.setAttribute('aria-label', unread ? 'Chat, ada pembaruan' : 'Chat');
   }
 
   addMsg(from: 'cust' | 'you', text: string): void {
     this.removeTyping();
     const el = document.createElement('div');
     el.className = `msg ${from}`;
-    el.innerHTML = `<span class="who">${from === 'cust' ? 'PENUMPANG' : 'KAMU'}</span>${text}`;
+    const who = document.createElement('span');
+    who.className = 'who';
+    who.textContent = from === 'cust' ? 'PENUMPANG' : 'KAMU';
+    el.append(who, text);
     this.chatList.appendChild(el);
-    this.chatList.scrollTop = this.chatList.scrollHeight;
+    this.scrollToLatest();
+    if (from === 'cust') this.markChatUpdate();
   }
 
   addSys(text: string): void {
@@ -248,7 +271,8 @@ export class PhoneUI {
     el.className = 'chat-system';
     el.textContent = text;
     this.chatList.appendChild(el);
-    this.chatList.scrollTop = this.chatList.scrollHeight;
+    this.scrollToLatest();
+    this.markChatUpdate();
   }
 
   showTyping(): void {
@@ -258,7 +282,7 @@ export class PhoneUI {
     el.innerHTML = 'penumpang mengetik <i>.</i><i>.</i><i>.</i>';
     this.chatList.appendChild(el);
     this.typingEl = el;
-    this.chatList.scrollTop = this.chatList.scrollHeight;
+    this.scrollToLatest();
   }
 
   removeTyping(): void {

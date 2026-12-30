@@ -29,6 +29,7 @@ export interface PropsContext {
   lamps: { x: number; z: number }[];
   emissiveFx: boolean;
   spatial?: boolean;
+  skipKiosRoad?: number;
 }
 
 interface Xform {
@@ -106,6 +107,7 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
   const pools: { x: number; z: number; r: number; col: [number, number, number] }[] = [];
   const dishes: Xform[] = [];
   const bamboos: Xform[] = [];
+  let kioskCount = 0;
 
   for (const r of roads) {
     const widths: Record<string, number> = {
@@ -151,11 +153,13 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
           const probeK = ctx.roadProbe(kx, kz, r.i);
           if (!probeK || probeK.d < probeK.hw + 0.4 || probeK.d > probeK.hw + sidewalkW + 0.4) continue;
           if (nearLamp(kx, kz, 3.0)) continue;
+          kioskCount++;
+          if (r.i === ctx.skipKiosRoad) continue;
           kiosBody.push({ x: kx, y: curbH, z: kz, rotY: yaw, s: 1 });
-          const lit = ctx.emissiveFx && rand(r.i * 211 + i * 13 + kiosBody.length * 7) < 0.55;
+          const lit = ctx.emissiveFx && rand(r.i * 211 + i * 13 + kioskCount * 7) < 0.55;
           if (lit) {
-            const c = KIOS_SIGNS[Math.floor(rand(r.i * 307 + kiosBody.length * 11) * KIOS_SIGNS.length) % KIOS_SIGNS.length];
-            const boost = 1.5 + rand(r.i * 401 + kiosBody.length) * 1.3;
+            const c = KIOS_SIGNS[Math.floor(rand(r.i * 307 + kioskCount * 11) * KIOS_SIGNS.length) % KIOS_SIGNS.length];
+            const boost = 1.5 + rand(r.i * 401 + kioskCount) * 1.3;
             kiosSign.push({ x: kx, y: curbH, z: kz, rotY: yaw, s: 1 });
             kiosSignTint.push([c[0] * boost, c[1] * boost, c[2] * boost]);
             kiosGlow.push({ x: kx, y: curbH, z: kz, rotY: yaw, s: 1 });

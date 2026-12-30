@@ -70,6 +70,16 @@ Gunakan `&nospatial` untuk membandingkan batch global dan `&occlusion` untuk men
 culling eksperimental. Tes acuan berjalan pada MacBook Pro 13 inci 2019, Iris Plus 645, RAM 8 GB,
 dan Chrome. Target preset Performance adalah p95 maksimal 22,2 ms dan median sekitar 16,7 ms.
 
+## Pilot Braga Pendek
+
+Ruas dari Naripan ke Asia Afrika memakai fasad dan perlengkapan jalan yang dibuat khusus di atas tapak OSM. Gedung Merdeka, Museum Konferensi Asia Afrika, De Majestic, dan De Vries dimodelkan sebagai eksterior. Ruko memakai komponen fasad yang mengikuti karakter kawasan.
+
+- [Inspeksi dari Jalan Braga ke arah Asia Afrika](http://127.0.0.1:5173/?skipmenu&tp=-65,1565,171) saat Vite berjalan di port 5173.
+- Tambahkan `&nobraga` pada URL inspeksi untuk membandingkan peta dasar dari posisi kamera yang sama.
+- Jalankan `pnpm benchmark 'http://127.0.0.1:4173/?benchmark=braga&quality=performance'` untuk mengukur lintasan Braga Pendek. Bandingkan dengan `&nobraga` pada viewport dan perangkat yang sama. Ulangi dengan `quality=default`.
+
+Referensi visual dan tapak [studi Braga Pendek dari Itenas](https://ejurnal.itenas.ac.id/index.php/rekakarsa/article/view/3674), [Gedung Merdeka](https://commons.wikimedia.org/wiki/Category:Gedung_Merdeka), [dokumen cagar budaya De Majestic](https://jdih.bandung.go.id/media/04466b35-c836-40e8-bcf0-b3fc2d1bbca2?download=true#page=4), dan [Direktori Pariwisata De Vries](https://direktoripariwisata.id/pdf/8522#page=1).
+
 ## Kontrol
 
 | Tombol | Aksi |
@@ -107,7 +117,7 @@ URL params (untuk pengujian headless / screenshot):
 | `&anom=faceless` | paksa arketipe masuk dek (`faceless`, `deadchat`, `creepydest`, `goldfare`) |
 | `&look` | kamera selalu menoleh ke belakang |
 | `&highcam` | kamera drone untuk inspeksi dunia |
-| `&tp=x,z` | teleport titik spawn ke koordinat dunia (inspeksi) |
+| `&tp=x,z,yaw` | teleport ke koordinat dunia, dengan arah kamera opsional dalam derajat |
 | `&debug` | overlay debug (fps, fase game, posisi) |
 | `&drive` | gas terkunci (uji motion blur / screenshot headless) |
 | `&begal` | paksa event begal setelah menerima order dan mulai berkendara |
