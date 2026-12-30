@@ -12,6 +12,15 @@ interface GraphicsChoice {
   onChange: (performance: boolean) => void;
 }
 
+interface NightIntro {
+  night: number;
+  day: string;
+  time: string;
+  radio: string;
+  note: string;
+  quota: number;
+}
+
 export class Screens {
   private readonly root: HTMLElement;
 
@@ -39,8 +48,8 @@ export class Screens {
     const label = document.createElement('label');
     label.className = 'graphics-choice';
     const select = document.createElement('select');
-    select.add(new Option('Default', 'default'));
-    select.add(new Option('Performance', 'performance'));
+    select.add(new Option('Standar', 'default'));
+    select.add(new Option('Performa', 'performance'));
     select.value = graphics.performance ? 'performance' : 'default';
     select.addEventListener('change', () => graphics.onChange(select.value === 'performance'));
     label.append('Grafis ', select);
@@ -49,80 +58,81 @@ export class Screens {
 
   showTitle(nights: { n: number; unlocked: boolean }[], best: number, onPick: (n: number) => void, graphics: GraphicsChoice): void {
     const el = this.screen();
-    const panel = document.createElement('div');
-    panel.className = 'panel';
+    el.classList.add('front-screen', 'title-screen');
+    const latest = nights.reduce((last, night) => night.unlocked ? night.n : last, 0);
     const nightButtons = nights
       .map(({ n, unlocked }) =>
         unlocked
-          ? `<button class="btn primary" data-night="${n}" style="min-width:140px">MALAM ${n}</button>`
-          : `<button class="btn" disabled style="min-width:140px">MALAM ${n} 🔒</button>`,
+          ? `<li><button type="button" class="night-choice${n === latest ? ' night-choice-current' : ''}" data-night="${n}">
+              <span>Malam ${n}</span><small>Mulai <span aria-hidden="true">↗</span></small>
+            </button></li>`
+          : `<li class="night-locked"><span>Malam ${n}</span><small>Terkunci</small></li>`,
       )
       .join('');
-    panel.innerHTML = `
-      <h1 class="game-title">JEMPUTAN <span>TERAKHIR</span></h1>
-      <div class="subtitle">simulasi ojol malam • bandung • jam 01:12</div>
-      <div class="btn-row" style="max-width:600px;margin:14px auto">${nightButtons}</div>
-      <div class="controls-help">
-        <span><kbd>W</kbd>/<kbd>S</kbd></span><span>gas / rem & mundur</span>
-        <span><kbd>A</kbd>/<kbd>D</kbd></span><span>belok</span>
-        <span><kbd>Space</kbd></span><span>rem kuat</span>
-        <span><kbd>E</kbd> (tahan)</span><span>menoleh ke belakang</span>
-        <span><kbd>Tab</kbd></span><span>ponsel</span>
-        <span><kbd>F</kbd> (tahan)</span><span>turunkan penumpang paksa</span>
-        <span><kbd>Esc</kbd></span><span>jeda</span>
-      </div>
-      <p style="max-width:520px">Kumpulkan uang untuk pulang kampung. Terima orderan yang normal.
-      Tolak yang tidak normal. Percaya chat-mu. Percaya kaca spion-mu.
-      <br><b style="color:var(--warn)">Setiap anomali selalu meninggalkan satu tanda.</b></p>
-      <div class="best-score">skor terbaik: ${best}</div>`;
-    this.graphicsControl(panel, graphics);
-    el.appendChild(panel);
-    panel.querySelectorAll('button[data-night]').forEach((b) => {
-      b.addEventListener('click', () => onPick(Number((b as HTMLElement).dataset.night)));
+    el.innerHTML = `
+      <main class="title-layout" aria-labelledby="title-heading">
+        <header class="title-hero">
+          <p class="front-kicker">Bandung <span aria-hidden="true">/</span> Selepas tengah malam</p>
+          <h1 class="game-title" id="title-heading" tabindex="-1">Jemputan<br /><span>Terakhir</span></h1>
+          <p class="title-premise">Kamu narik ojol malam-malam buat ngumpulin ongkos pulang kampung. Baca chat sebelum terima order. Kalau ada yang janggal, mending lewatkan.</p>
+        </header>
+        <section class="night-select" aria-labelledby="night-select-heading">
+          <h2 id="night-select-heading">Pilih malam</h2>
+          <ul class="night-list">${nightButtons}</ul>
+        </section>
+        <footer class="title-footer">
+          <details class="title-controls">
+            <summary>Cara main</summary>
+            <dl>
+              <dt><kbd>W</kbd> / <kbd>S</kbd></dt><dd>Gas / rem dan mundur</dd>
+              <dt><kbd>A</kbd> / <kbd>D</kbd></dt><dd>Belok kiri / kanan</dd>
+              <dt><kbd>Spasi</kbd></dt><dd>Rem mendadak</dd>
+              <dt><kbd>Tab</kbd></dt><dd>Buka atau tutup HP</dd>
+              <dt>Tahan <kbd>E</kbd></dt><dd>Lihat ke belakang</dd>
+              <dt>Tahan <kbd>F</kbd></dt><dd>Turunkan penumpang paksa</dd>
+              <dt><kbd>Esc</kbd></dt><dd>Jeda</dd>
+            </dl>
+          </details>
+          <div class="title-settings">
+            <span class="best-score">Skor terbaik <b>${best.toLocaleString('id-ID')}</b></span>
+          </div>
+        </footer>
+      </main>`;
+    this.graphicsControl(el.querySelector('.title-settings')!, graphics);
+    el.querySelectorAll<HTMLButtonElement>('button[data-night]').forEach((button) => {
+      button.addEventListener('click', () => onPick(Number(button.dataset.night)));
     });
+    el.querySelector<HTMLElement>('#title-heading')!.focus({ preventScroll: true });
   }
 
-  showInterlude(lines: string[], onDone: () => void): void {
+  showInterlude(intro: NightIntro, onStart: () => void, onBack: () => void): void {
     const el = this.screen();
-    const panel = document.createElement('div');
-    panel.className = 'panel';
-    panel.innerHTML = `<div id="interludeLines" style="text-align:left;min-height:180px"></div>
-      <button class="btn" id="btnSkip">lanjut ▸</button>`;
-    el.appendChild(panel);
-    const target = panel.querySelector('#interludeLines')!;
-    let li = 0;
-    let ci = 0;
-    let cancelled = false;
-    const typeNext = (): void => {
-      if (cancelled) return;
-      if (li >= lines.length) {
-        (panel.querySelector('#btnSkip') as HTMLElement).focus();
-        return;
-      }
-      const line = lines[li];
-      ci += 1;
-      let el2 = target.children[li] as HTMLElement | undefined;
-      if (!el2) {
-        el2 = document.createElement('div');
-        el2.className = line.startsWith('"') ? 'quote' : 'radio-line';
-        el2.style.marginBottom = '10px';
-        target.appendChild(el2);
-      }
-      el2.textContent = line.slice(0, ci);
-      if (ci >= line.length) {
-        li += 1;
-        ci = 0;
-        setTimeout(typeNext, 550);
-      } else {
-        setTimeout(typeNext, 18);
-      }
-    };
-    typeNext();
-    const done = (): void => {
-      cancelled = true;
-      onDone();
-    };
-    panel.querySelector('#btnSkip')!.addEventListener('click', done);
+    el.classList.add('front-screen', 'intro-screen');
+    el.innerHTML = `
+      <main class="intro-layout" aria-labelledby="intro-heading">
+        <header>
+          <p class="front-kicker">${intro.day} <span aria-hidden="true">/</span> <time datetime="${intro.time}">${intro.time} WIB</time></p>
+          <h1 id="intro-heading" tabindex="-1">Malam ${intro.night}</h1>
+        </header>
+        <figure class="radio-dispatch">
+          <figcaption>Radio Bandung</figcaption>
+          <blockquote>“<span></span>”</blockquote>
+        </figure>
+        <p class="intro-note"></p>
+        <div class="intro-target">
+          <span>Target pendapatan</span>
+          <strong>Rp ${intro.quota.toLocaleString('id-ID')}</strong>
+        </div>
+        <div class="intro-actions">
+          <button type="button" class="front-start" id="btnSkip">Mulai narik <span aria-hidden="true">→</span></button>
+          <button type="button" class="front-back">Kembali ke menu</button>
+        </div>
+      </main>`;
+    el.querySelector('.radio-dispatch blockquote span')!.textContent = intro.radio;
+    el.querySelector('.intro-note')!.textContent = intro.note;
+    el.querySelector('#btnSkip')!.addEventListener('click', onStart, { once: true });
+    el.querySelector('.front-back')!.addEventListener('click', onBack, { once: true });
+    el.querySelector<HTMLElement>('#intro-heading')!.focus({ preventScroll: true });
   }
 
   showNightEnd(

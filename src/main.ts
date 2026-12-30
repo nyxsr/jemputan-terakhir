@@ -1,7 +1,7 @@
 import { createScarePortrait } from './ui/jumpscare';
 import { updatePassengerLighting } from './render/passengerLighting';
 import * as THREE from 'three';
-import { NIGHT_COUNT, PLAYER } from './constants';
+import { NIGHTS, NIGHT_COUNT, PLAYER } from './constants';
 import { mulberry32 } from './rng';
 import { AudioSynth } from './audio/synth';
 import { Ambient } from './game/ambient';
@@ -46,7 +46,7 @@ async function boot(loading: BootScreen): Promise<void> {
   const seed = benchmark ? 499125 : debugSeed !== null && Number.isInteger(Number(debugSeed)) ? Number(debugSeed) : undefined;
   let performancePreset = (params.get('quality') ?? localStorage.getItem(GRAPHICS_KEY)) === 'performance';
   const pixelRatio = () => Math.min(window.devicePixelRatio, performancePreset ? 1 : 1.75) * (performancePreset ? 0.82 : 1);
-  let state: 'title' | 'playing' | 'paused' | 'ended' = 'title';
+  let state: 'title' | 'intro' | 'playing' | 'paused' | 'ended' = 'title';
   const input = new Input();
   input.attach(() => state === 'playing');
   const audio = new AudioSynth();
@@ -193,37 +193,32 @@ async function boot(loading: BootScreen): Promise<void> {
     return Math.min(NIGHT_COUNT, Math.max(1, Number(localStorage.getItem('jt-unlocked') ?? 1) || 1));
   }
 
-  const INTERLUDES: Record<number, string[]> = {
-    1: [
-      'MALAM 1 — SENIN, 01:12.',
-      '"Radio kota: warga Gang Cikutra melaporkan seorang penumpang yang turun di depan rumah mereka pukul dua pagi. Tidak ada yang mengetuk pintu. Tidak ada jejak."',
-      'Kamu butuh Rp 100.000 malam ini. Ibu menunggu kabar soal tiket pulang kampung.',
-      'Awas radiomu. Awas chat aneh. Awas yang duduk di belakangmu.',
-    ],
-    2: [
-      'MALAM 2 — SELASA, 00:58.',
-      '"Radio kota: petugas menyisir Jalan Cihampelas setelah seorang driver melapor melihat penumpang menghilang dari kursi belakangnya di lampu merah. Motornya utuh. Kursinya dingin."',
-      'Kuota malam ini Rp 120.000. Kata driver senior, yang duduk menatap ke belakang tidak pernah turun di alamat manapun.',
-      'Spionmu bukan hiasan. Tapi jangan percaya spion sepenuhnya.',
-    ],
-    3: [
-      'MALAM 3 — RABU, 00:41.',
-      '"Berita daerah: keluarga di Antapani masih menunggu kabar anaknya yang pulang shift malam. Motornya ditemukan utuh. Helmenya juga. Tapi bukan dia."',
-      'Rp 140.000 sebelum subuh. Jangan percaya penumpang yang menyebut namamu — atau jalan tempat kamu tinggal.',
-      'Kalau dia tidak muncul di spion, ia tetap di sana. Itu lebih buruk.',
-    ],
-    4: [
-      'MALAM 4 — KAMIS, 00:27.',
-      '"Stasiun kereta Bandung mencatat penumpang tanpa tiket naik kereta yang sama setiap malam, berimpit dua orang — meski hanya ada satu kursi."',
-      'Rp 160.000. Malam ini mereka jago berpura-pura normal. Chat mereka manis. Wajah mereka sopan.',
-      'Bila ragu — ragulah. Ragu lebih murah daripada nyawa.',
-    ],
-    5: [
-      'MALAM 5 — JUMAT, 00:12.',
-      '"Radio gelombang pendek menangkap siaran berulang dari frekuensi tak dikenal: pulang… pulang… pulang…"',
-      'Malam terakhir. Rp 180.000, lalu tiket pulang kampung dibeli. Ibu menunggu.',
-      'Setelah order terakhir malam ini — kamu pulang. Apa pun yang duduk di belakangmu.',
-    ],
+  const INTERLUDES: Record<number, { day: string; radio: string; note: string }> = {
+    1: {
+      day: 'Senin',
+      radio: 'Warga Cikutra dengar motor berhenti di depan rumah semalam. Begitu pintu dibuka, jalan sudah kosong.',
+      note: 'Ibu nanya kapan kamu pulang. Kamu belum berani janji sebelum uang tiketnya cukup.',
+    },
+    2: {
+      day: 'Selasa',
+      radio: 'Semalam ada pengemudi ojol yang minta bantuan di Cihampelas. Katanya, penumpangnya hilang waktu dia berhenti di lampu merah.',
+      note: 'Waktu mangkal tadi, seorang pengemudi bilang dia selalu cek spion sebelum jalan lagi.',
+    },
+    3: {
+      day: 'Rabu',
+      radio: 'Di Antapani, seorang pekerja sif malam belum pulang sejak kemarin. Motor dan helmnya ditemukan di pinggir jalan.',
+      note: 'Kalau calon penumpang tahu jalan rumahmu padahal kalian belum pernah ketemu, mending lewati ordernya.',
+    },
+    4: {
+      day: 'Kamis',
+      radio: 'Petugas Stasiun Bandung bilang ada yang rutin naik kereta terakhir. Aneh, kursi yang dia duduki selalu tercatat kosong.',
+      note: 'Chat yang sopan belum tentu bikin jemputannya aman. Cek dulu sebelum kamu jalan.',
+    },
+    5: {
+      day: 'Jumat',
+      radio: 'Siaran tadi sempat putus. Sebelum suaranya hilang, kami cuma dengar satu kata, diulang-ulang: pulang.',
+      note: 'Kalau target malam ini tercapai, besok kamu bisa beli tiket. Ibu sudah minta dikabari begitu kamu berangkat.',
+    },
   };
 
   function applyGraphics(): void {
@@ -258,27 +253,34 @@ async function boot(loading: BootScreen): Promise<void> {
   applyGraphics();
 
   function showTitle(): void {
+    state = 'title';
     const max = unlockedMax();
     const nights = Array.from({ length: NIGHT_COUNT }, (_, i) => ({ n: i + 1, unlocked: i + 1 <= max }));
     screens.showTitle(nights, bestScore(), (n) => startNight(n, true), graphicsChoice());
   }
 
   function startNight(n: number, withInterlude: boolean, retryAfterBegal = false): void {
-    currentNight = Math.max(1, Math.min(NIGHT_COUNT, n));
-    audio.unlock();
-    phone.open();
-    bike.reset(spawn.x, spawn.z, spawnYaw, city.groundHeightAt(spawn.x, spawn.z));
-    city.resetSimReady(); // kerucut/kardus/karung kembali ke tempat semula
-    state = 'playing';
-    if (withInterlude) {
-      screens.showInterlude(INTERLUDES[currentNight] ?? INTERLUDES[1], () => {
-        screens.hideAll();
-        night.begin(currentNight, seed); // mulai hitungan mundur setelah interlude ditutup
-      });
-    } else {
+    const selected = Math.max(1, Math.min(NIGHT_COUNT, n));
+    const begin = (): void => {
+      currentNight = selected;
+      audio.unlock();
+      phone.open();
+      bike.reset(spawn.x, spawn.z, spawnYaw, city.groundHeightAt(spawn.x, spawn.z));
+      city.resetSimReady();
+      state = 'playing';
       night.begin(currentNight, seed, retryAfterBegal);
       screens.hideAll();
+    };
+    if (!withInterlude) {
+      begin();
+      return;
     }
+
+    state = 'intro';
+    const { clockStartMin, quota } = NIGHTS[selected];
+    const hour = String(Math.floor(clockStartMin / 60)).padStart(2, '0');
+    const minute = String(clockStartMin % 60).padStart(2, '0');
+    screens.showInterlude({ ...INTERLUDES[selected], night: selected, time: `${hour}:${minute}`, quota }, begin, showTitle);
   }
 
   function onNightEnd(res: NightResult): void {
@@ -290,12 +292,7 @@ async function boot(loading: BootScreen): Promise<void> {
     }
     if (res.ending) {
       phone.close();
-      screens.showEnding({
-        onTitle: () => {
-          state = 'title';
-          showTitle();
-        },
-      });
+      screens.showEnding({ onTitle: showTitle });
       return;
     }
     if (res.ok && res.night >= unlockedMax() && res.night < NIGHT_COUNT) {
@@ -311,18 +308,16 @@ async function boot(loading: BootScreen): Promise<void> {
     } else {
       screens.showNightEnd(res.night, stats, res.ok, {
         onRetry: () => startNight(currentNight, false),
-        onTitle: () => {
-          state = 'title';
-          showTitle();
-        },
+        onTitle: showTitle,
         onNext: res.ok && res.night < NIGHT_COUNT ? () => startNight(res.night + 1, true) : undefined,
       });
     }
   }
 
-  showTitle();
   if (params.has('skipmenu') || benchmark) {
     startNight(Number(params.get('night') ?? 1) || 1, false); // dev helper: ?skipmenu (&night=2..5)
+  } else {
+    showTitle();
   }
   if (params.has('maptab')) {
     phone.focusTab('map'); // dev helper: langsung buka tab peta untuk screenshot
@@ -391,7 +386,6 @@ async function boot(loading: BootScreen): Promise<void> {
           onRestart: () => { screens.hidePause(); startNight(currentNight, false); },
           onTitle: () => {
             screens.hidePause();
-            state = 'title';
             phone.close();
             night.dispose();
             showTitle();
