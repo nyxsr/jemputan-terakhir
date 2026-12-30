@@ -5,11 +5,13 @@ export class Input {
   private escFlag = false;
   private fHoldTime = 0;
 
-  attach(): void {
+  attach(isPlaying = () => true): void {
     window.addEventListener('keydown', (e) => {
-      if (e.code === 'Tab') e.preventDefault();
-      if (e.code === 'Space' && !e.repeat) e.preventDefault();
-      if (e.code === 'Tab' && !e.repeat) this.tabFlag = true;
+      if (e.code === 'Tab' && isPlaying()) {
+        e.preventDefault();
+        if (!e.repeat) this.tabFlag = true;
+      }
+      if (e.code === 'Space' && !e.repeat && isPlaying()) e.preventDefault();
       if (e.code === 'Escape' && !e.repeat) this.escFlag = true;
       this.keys.add(e.code);
     });

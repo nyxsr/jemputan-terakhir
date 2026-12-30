@@ -7,6 +7,11 @@ export interface NightStats {
   rejectedAnoms: number;
 }
 
+interface GraphicsChoice {
+  performance: boolean;
+  onChange: (performance: boolean) => void;
+}
+
 export class Screens {
   private readonly root: HTMLElement;
 
@@ -35,7 +40,19 @@ export class Screens {
     el.innerHTML = `<div class="panel"><div class="radio-line">${text}</div></div>`;
   }
 
-  showTitle(nights: { n: number; unlocked: boolean }[], best: number, onPick: (n: number) => void): void {
+  private graphicsControl(panel: HTMLElement, graphics: GraphicsChoice): void {
+    const label = document.createElement('label');
+    label.className = 'graphics-choice';
+    const select = document.createElement('select');
+    select.add(new Option('Default', 'default'));
+    select.add(new Option('Performance', 'performance'));
+    select.value = graphics.performance ? 'performance' : 'default';
+    select.addEventListener('change', () => graphics.onChange(select.value === 'performance'));
+    label.append('Grafis ', select);
+    panel.appendChild(label);
+  }
+
+  showTitle(nights: { n: number; unlocked: boolean }[], best: number, onPick: (n: number) => void, graphics: GraphicsChoice): void {
     const el = this.screen();
     const panel = document.createElement('div');
     panel.className = 'panel';
@@ -63,6 +80,7 @@ export class Screens {
       Tolak yang tidak normal. Percaya chat-mu. Percaya kaca spion-mu.
       <br><b style="color:var(--warn)">Setiap anomali selalu meninggalkan satu tanda.</b></p>
       <div class="best-score">skor terbaik: ${best}</div>`;
+    this.graphicsControl(panel, graphics);
     el.appendChild(panel);
     panel.querySelectorAll('button[data-night]').forEach((b) => {
       b.addEventListener('click', () => onPick(Number((b as HTMLElement).dataset.night)));
@@ -178,7 +196,7 @@ export class Screens {
     panel.querySelector('#btnRetry')!.addEventListener('click', () => h.onRetry());
   }
 
-  showPause(h: { onResume: () => void; onRestart: () => void; onTitle: () => void }): void {
+  showPause(h: { onResume: () => void; onRestart: () => void; onTitle: () => void }, graphics: GraphicsChoice): void {
     const existing = document.getElementById('pauseScreen');
     if (existing) return;
     const el = document.createElement('div');
@@ -192,6 +210,7 @@ export class Screens {
         <button class="btn" id="btnRestart">ULANGI</button>
         <button class="btn" id="btnToTitle">JUDUL</button>
       </div></div>`;
+    this.graphicsControl(el.querySelector('.panel')!, graphics);
     this.root.appendChild(el);
     el.querySelector('#btnResume')!.addEventListener('click', () => { h.onResume(); });
     el.querySelector('#btnRestart')!.addEventListener('click', () => { h.onRestart(); });

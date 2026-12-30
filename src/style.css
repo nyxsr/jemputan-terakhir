@@ -323,7 +323,7 @@ html, body {
   pointer-events: none;
 }
 
-/* ---------- Street / speed chip ---------- */
+/* ---------- Street chip ---------- */
 .street-chip {
   position: fixed;
   bottom: 18px;
@@ -338,4 +338,17 @@ html, body {
   pointer-events: none;
 }
 .street-chip b { color: var(--text); font-size: 13px; display: block; font-weight: 600; }
-.street-chip .kmh { font-family: var(--mono); color: var(--accent); }
+
+.graphics-choice {
+  display: block;
+  margin-top: 14px;
+}
+
+.graphics-choice select {
+  margin-left: 0.35em;
+  padding: 0.35em 0.55em;
+  color: inherit;
+  background: #17130e;
+  border: 1px solid #705838;
+  font: inherit;
+}

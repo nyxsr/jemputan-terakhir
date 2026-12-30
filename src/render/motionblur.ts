@@ -58,7 +58,7 @@ function buildGhost(source: THREE.Object3D): { node: THREE.Object3D; mats: THREE
 }
 
 /**
- * Per-object motion blur: each tracked root (bike, passenger) gets a ghost
+ * Per-object motion blur: each tracked root gets a ghost
  * hierarchy; every frame the pass re-renders N interpolated copies between
  * the previous and current world transforms into the HDR buffer, producing
  * a genuine object-space smear (background stays sharp) that occludes

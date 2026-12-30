@@ -28,6 +28,7 @@ Blender; diverifikasi visual lewat screenshot).
 import json
 import os
 import struct
+from quantize_glb import quantize_glb
 import sys
 from collections import OrderedDict
 
@@ -205,13 +206,13 @@ class Glb:
         bin_data = b"".join(self.bin_chunks)
         bin_data += b"\x00" * ((4 - len(bin_data) % 4) % 4)
         total = 12 + 8 + len(json_data) + 8 + len(bin_data)
+        data = (struct.pack("<4sII", b"glTF", 2, total)
+                + struct.pack("<I4s", len(json_data), b"JSON") + json_data
+                + struct.pack("<I4s", len(bin_data), b"BIN\0") + bin_data)
+        packed = quantize_glb(data)
         with open(path, "wb") as f:
-            f.write(struct.pack("<4sII", b"glTF", 2, total))
-            f.write(struct.pack("<I4s", len(json_data), b"JSON"))
-            f.write(json_data)
-            f.write(struct.pack("<I4s", len(bin_data), b"BIN\0"))
-            f.write(bin_data)
-        report["glb_bytes"] = total
+            f.write(packed)
+        report["glb_bytes"] = len(packed)
         with open(os.path.splitext(path)[0] + ".report.json", "w") as f:
             json.dump(report, f, indent=2)
 

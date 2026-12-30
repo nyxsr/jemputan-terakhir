@@ -303,7 +303,6 @@ void main() {
 
 const BEAM_FRAG = /* glsl */ `
 uniform vec3 uColor;
-uniform float uTime;
 uniform float uIntensity;
 varying vec2 vUv;
 varying vec3 vNormalW;
@@ -313,8 +312,7 @@ void main() {
   vec3 V = normalize(cameraPosition - vWorld);
   float edge = pow(1.0 - abs(dot(normalize(vNormalW), V)), 1.5);
   float nearFade = smoothstep(1.1, 3.2, length(cameraPosition - vWorld)); // never paint the lens from inside
-  float flick = 0.88 + 0.12 * sin(uTime * 31.0) * sin(uTime * 7.3 + 1.7);
-  float a = along * edge * flick * nearFade * uIntensity;
+  float a = along * edge * nearFade * uIntensity;
   gl_FragColor = vec4(uColor * a, a);
 }
 `;
@@ -323,24 +321,22 @@ const HEADLIGHT_GLOW = new THREE.Color(1.45, 1.36, 1.08);
 
 /**
  * Fake-volumetric headlight beam for the player's motor: a single additive
- * cone shell kept OUTSIDE bike.group (the motion-blur ghost would smear it
- * into a solid shell) and synced to the headlight's world pose every frame.
+ * cone shell aligned to the spotlight's world position and direction.
  */
 export class HeadlightBeam {
   readonly mesh: THREE.Mesh;
-  private readonly mat: THREE.ShaderMaterial;
+  private readonly forward = new THREE.Vector3(0, 0, -1);
+  private readonly direction = new THREE.Vector3();
 
   constructor(scene: THREE.Scene) {
-    const geo = new THREE.CylinderGeometry(0.22, 1.65, 13.0, 16, 1, true);
-    geo.translate(0, -13.0 / 2, 0); // origin at the lamp
+    const geo = new THREE.CylinderGeometry(0.11, 2.15, 18, 16, 1, true);
+    geo.translate(0, -9, 0); // origin at the lamp
     geo.rotateX(-Math.PI / 2);      // axis → -Z (forward)
-    geo.rotateX(-0.05);             // slight downward tilt, like the spotlight
-    this.mat = new THREE.ShaderMaterial({
+    const mat = new THREE.ShaderMaterial({
       vertexShader: BEAM_VERT,
       fragmentShader: BEAM_FRAG,
       uniforms: {
         uColor: { value: HEADLIGHT_GLOW.clone() },
-        uTime: { value: 0 },
         uIntensity: { value: 0.3 },
       },
       transparent: true,
@@ -348,20 +344,17 @@ export class HeadlightBeam {
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    this.mesh = new THREE.Mesh(geo, this.mat);
+    this.mesh = new THREE.Mesh(geo, mat);
     this.mesh.renderOrder = 6;
     this.mesh.frustumCulled = false;
     scene.add(this.mesh);
   }
 
-  /** Pin the beam to the bike group's headlight mount (local pos is bike.ts's). */
-  sync(bikeGroup: THREE.Object3D, time: number): void {
-    this.mat.uniforms.uTime.value = time;
-    const p = this.mesh.position;
-    const q = bikeGroup.quaternion;
-    // local (0, 0.98, -1.6) → world: starts in front of the rider's eye
-    p.set(0, 0.98, -1.6).applyQuaternion(q).add(bikeGroup.position);
-    this.mesh.quaternion.copy(q);
+  sync(headlight: THREE.SpotLight): void {
+    headlight.getWorldPosition(this.mesh.position);
+    headlight.target.getWorldPosition(this.direction);
+    this.direction.sub(this.mesh.position).normalize();
+    this.mesh.quaternion.setFromUnitVectors(this.forward, this.direction);
   }
 
   setVisible(v: boolean): void {

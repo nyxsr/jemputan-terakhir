@@ -30,6 +30,7 @@ export class PostFX {
   private readonly vhs = new VHSPass();
   private readonly camera: THREE.PerspectiveCamera;
   private time = 0;
+  private pixelRatio: number;
 
   /** accumulated render time — advances even in the headless autotest path */
   get elapsed(): number {
@@ -42,12 +43,9 @@ export class PostFX {
     camera: THREE.PerspectiveCamera,
   ) {
     this.camera = camera;
+    this.pixelRatio = renderer.getPixelRatio();
     const size = renderer.getSize(new THREE.Vector2());
-    const pr = renderer.getPixelRatio();
-    const rt = new THREE.WebGLRenderTarget(size.x * pr, size.y * pr, {
-      type: THREE.HalfFloatType,
-    });
-    this.composer = new EffectComposer(renderer, rt);
+    this.composer = new EffectComposer(renderer);
     this.composer.addPass(new RenderPass(scene, camera));
     this.motionBlur.setCamera(camera);
     this.composer.addPass(this.motionBlur);
@@ -82,10 +80,15 @@ export class PostFX {
     this.composer.render(dt);
   }
 
-  setSize(w: number, h: number): void {
-    this.composer.setSize(w, h);
+  setSize(w: number, h: number, performance = false): void {
     const pr = this.renderer.getPixelRatio();
-    this.fogPass.setSize(w * pr, h * pr);
-    this.fxaa.setSize(w, h);
+    if (pr !== this.pixelRatio) {
+      this.pixelRatio = pr;
+      this.composer.setPixelRatio(pr);
+    }
+    this.composer.setSize(w, h);
+    const depthScale = performance ? 0.65 : 1;
+    this.fogPass.setSize(Math.max(1, Math.round(w * pr * depthScale)), Math.max(1, Math.round(h * pr * depthScale)));
+    this.fxaa.setSize(w * pr, h * pr);
   }
 }

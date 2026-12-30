@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { PLAYER } from '../constants';
 import type { Input } from '../input';
-import { buildBikeHead } from './bikeHead';
+import { buildBikeHead, HEADLIGHT_LENS } from './bikeHead';
 import type { City } from '../world/city';
 
 export interface CamPose {
@@ -18,19 +18,19 @@ export class Bike {
   readonly group = new THREE.Group();
   private readonly mirrorCam: THREE.PerspectiveCamera;
   private readonly mirrorRT: THREE.WebGLRenderTarget;
-  private readonly headlight: THREE.SpotLight;
+  readonly headlight: THREE.SpotLight;
   private readonly taillightMat: THREE.MeshBasicMaterial;
   private readonly taillightGlow: THREE.PointLight;
   private readonly phoneScreenMat: THREE.MeshBasicMaterial;
   private readonly phoneScreenCanvas: HTMLCanvasElement;
   private readonly phoneScreenTex: THREE.CanvasTexture;
-  private speedoDraw: ((kmh: number) => void) | null = null;
+  private readonly speedoDraw: (kmh: number) => void;
   private phoneLit = 0;
   private phoneLitTarget = 0.5;
   private lean = 0;
   private shake = 0;
   private lookBack = 0;
-  private bobPhase = 0;
+  private rideTime = 0;
   private steerSmooth = 0;
   /** dev/diagnostic overrides for aerial screenshots */
   camHeightOverride: number | null = null;
@@ -41,9 +41,10 @@ export class Bike {
     this.yaw = yaw;
 
     // headlight (mounted in the front cowl)
-    this.headlight = new THREE.SpotLight(0xf8f3e0, 150, 95, 0.5, 0.6, 1.35);
-    this.headlight.position.set(0, 0.98, -0.9);
-    this.headlight.target.position.set(0, 0.3, -16);
+    this.headlight = new THREE.SpotLight(0xf8f3e0, 380, 85, 0.32, 0.58, 1.35);
+    this.headlight.position.copy(HEADLIGHT_LENS);
+    this.headlight.position.z -= 0.018;
+    this.headlight.target.position.set(0, 0.12, -22);
     this.headlight.castShadow = true;
     this.headlight.shadow.mapSize.set(1024, 1024);
     this.headlight.shadow.camera.near = 0.5;
@@ -77,6 +78,7 @@ export class Bike {
     this.mirrorCam = new THREE.PerspectiveCamera(60, aspect, 0.2, 160);
     this.mirrorCam.rotation.order = 'YXZ';
     this.mirrorCam.layers.enable(1); // mirrorshade anomaly lives on layer 1
+    this.reset(x, z, yaw);
   }
 
   get mirrorCamera(): THREE.PerspectiveCamera {
@@ -100,14 +102,15 @@ export class Bike {
     return { canvas: this.phoneScreenCanvas, tex: this.phoneScreenTex };
   }
 
-  reset(x: number, z: number, yaw: number): void {
-    this.pos.set(x, 0, z);
+  reset(x: number, z: number, yaw: number, groundHeight = 0): void {
+    this.pos.set(x, groundHeight, z);
     this.yaw = yaw;
     this.speed = 0;
     this.lean = 0;
     this.shake = 0;
     this.lookBack = 0;
-    this.bobPhase = 0;
+    this.rideTime = 0;
+    this.speedoDraw(0);
     this.steerSmooth = 0;
     this.group.position.copy(this.pos);
     this.group.rotation.y = this.yaw;
@@ -125,8 +128,7 @@ export class Bike {
 
     // longitudinal
     if (braking) {
-      this.speed -= Math.sign(this.speed) * PLAYER.brakeDecel * dt;
-      if (Math.abs(this.speed) < 0.4) this.speed = 0;
+      this.speed -= Math.sign(this.speed) * Math.min(Math.abs(this.speed), PLAYER.brakeDecel * dt);
     } else if (reverse) {
       this.speed -= PLAYER.accel * 0.7 * dt;
     } else if (throttle) {
@@ -142,24 +144,26 @@ export class Bike {
     this.yaw += yawRate * dt * (this.speed < -0.2 ? -1 : 1);
     this.lean += (this.steerSmooth * speedFrac * PLAYER.leanMax - this.lean) * Math.min(1, dt * 6);
 
-    // integrate
+    // Keep movement steps short enough to detect obstacles at top speed.
     const fx = -Math.sin(this.yaw);
     const fz = -Math.cos(this.yaw);
-    this.pos.x += fx * this.speed * dt;
-    this.pos.z += fz * this.speed * dt;
-
-    // collisions
+    const steps = Math.max(1, Math.ceil(Math.abs(this.speed) * dt / (PLAYER.collideRadius * 0.5)));
+    const stepTime = dt / steps;
     let hit = false;
-    const push = city.collide(this.pos.x, this.pos.z, PLAYER.collideRadius);
-    if (push) {
+    for (let step = 0; step < steps; step++) {
+      this.pos.x += fx * this.speed * stepTime;
+      this.pos.z += fz * this.speed * stepTime;
+      const push = city.collide(this.pos.x, this.pos.z, PLAYER.collideRadius);
+      if (!push) continue;
       this.pos.x += push.px;
       this.pos.z += push.pz;
-      if (Math.abs(this.speed) > 2.5) {
-        hit = true;
-        this.shake = Math.min(1, this.shake + 0.45);
-      }
-      this.speed *= 0.3;
+      const pushLength = Math.hypot(push.px, push.pz);
+      const intoWall = -(push.px * fx + push.pz * fz) / Math.max(pushLength, 1e-6) * Math.sign(this.speed);
+      if (intoWall * Math.abs(this.speed) > 2.5) hit = true;
+      this.speed *= 1 - 0.7 * THREE.MathUtils.clamp(intoWall, 0, 1);
     }
+    if (hit) this.addShake(0.45);
+
     const b = city.bounds;
     const margin = 6;
     if (this.pos.x < b.minX + margin || this.pos.x > b.maxX - margin || this.pos.z < b.minZ + margin || this.pos.z > b.maxZ - margin) {
@@ -170,10 +174,11 @@ export class Bike {
 
     // shake decay
     this.shake = Math.max(0, this.shake - dt * 2.2);
-    this.bobPhase += Math.abs(this.speed) * dt * 2.6;
+    this.rideTime += dt;
+    this.pos.y = THREE.MathUtils.damp(this.pos.y, city.groundHeightAt(this.pos.x, this.pos.z), 16, dt);
     this.phoneLit += (this.phoneLitTarget - this.phoneLit) * Math.min(1, dt * 4);
-    this.phoneScreenMat.color.setScalar(0.5 + 0.5 * this.phoneLit + 0.05 * Math.sin(this.bobPhase * 2.2));
-    this.speedoDraw?.(Math.abs(this.speed) * 3.6);
+    this.phoneScreenMat.color.setScalar(0.5 + 0.5 * this.phoneLit);
+    this.speedoDraw(Math.abs(this.speed) * 3.6);
     if (braking) {
       this.taillightMat.color.setRGB(3.4, 0.34, 0.26);
       this.taillightGlow.intensity = 2.4;
@@ -200,17 +205,17 @@ export class Bike {
     const fx = -Math.sin(this.yaw);
     const fz = -Math.cos(this.yaw);
     const speedFrac = Math.abs(this.speed) / PLAYER.maxSpeed;
-    const bob = Math.sin(this.bobPhase) * 0.02 * speedFrac;
+    const bob = Math.sin(this.rideTime * 10) * 0.004 * speedFrac;
     // during look-back the eye drifts back a little so the passenger's face is framed
     const fwdOff = 0.12 - this.lookBack * 0.3;
     const pos = new THREE.Vector3(
       this.pos.x + fx * fwdOff,
-      (this.camHeightOverride ?? PLAYER.camHeight) + bob - this.lookBack * 0.06,
+      this.pos.y + (this.camHeightOverride ?? PLAYER.camHeight) + bob - this.lookBack * 0.06,
       this.pos.z + fz * fwdOff,
     );
     const yaw = this.yaw + this.lookBack * Math.PI;
-    const pitch = (this.camPitchOverride ?? (-0.03 + this.lookBack * 0.13)) + (Math.random() - 0.5) * this.shake * 0.03;
-    const roll = this.lean + (Math.random() - 0.5) * this.shake * 0.05;
+    const pitch = (this.camPitchOverride ?? (-0.12 + this.lookBack * 0.22)) + Math.sin(this.rideTime * 23) * this.shake * 0.018;
+    const roll = this.lean + Math.sin(this.rideTime * 19) * this.shake * 0.025;
     return { pos, yaw, pitch, roll };
   }
 

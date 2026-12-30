@@ -11,7 +11,8 @@
     "test": "vitest run",
     "fetch-osm": "node scripts/fetch-osm.mjs",
     "fetch-simready": "node scripts/fetch-simready.mjs",
-    "screenshot": "node scripts/screenshot.mjs"
+    "screenshot": "node scripts/screenshot.mjs",
+    "benchmark": "node scripts/benchmark.mjs"
   },
   "dependencies": {
     "three": "^0.180.0"

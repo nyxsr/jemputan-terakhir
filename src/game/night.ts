@@ -129,11 +129,9 @@ export class NightController {
   }
 
   /** passenger rigs currently in the scene (for motion-blur tracking) */
-  get passengerRoots(): THREE.Object3D[] {
-    const roots: THREE.Object3D[] = [];
-    if (this.rig) roots.push(this.rig.group);
-    if (this.rig2) roots.push(this.rig2.group);
-    return roots;
+  collectPassengerRoots(roots: Set<THREE.Object3D>): void {
+    if (this.rig) roots.add(this.rig.group);
+    if (this.rig2) roots.add(this.rig2.group);
   }
 
   private readonly beacon: THREE.Group;
@@ -163,10 +161,10 @@ export class NightController {
   }
 
   // ---------- lifecycle ----------
-  begin(night: number): void {
+  begin(night: number, seed?: number): void {
     this.cfgN = Math.max(1, Math.min(5, Math.round(night)));
     this.cfg = NIGHTS[this.cfgN];
-    this.rng = mulberry32((Date.now() ^ Math.floor(Math.random() * 1e9)) & 0x7fffffff);
+    this.rng = mulberry32(seed ?? (Date.now() ^ Math.floor(Math.random() * 1e9)) & 0x7fffffff);
     Object.assign(this.wallet, { money: 0, score: 0, rating: NIGHT.ratingStart, lives: NIGHT.lives });
     this.plans = generateNight(this.rng, this.d.graph, this.d.spawn, this.cfg, this.d.forceArch);
     this.idx = -1;
@@ -534,14 +532,14 @@ export class NightController {
           const t = this.boardingT;
           this.rig.group.position.set(
             this.boardingFrom.x + (seat.x - this.boardingFrom.x) * t,
-            0,
+            bike.pos.y * t,
             this.boardingFrom.z + (seat.z - this.boardingFrom.z) * t,
           );
           this.rig.group.rotation.y = bike.yaw + this.rig.yawOffset;
           if (this.rig2) {
             this.rig2.group.position.set(
               this.boardingFrom.x + 0.3 + (seat2.x - this.boardingFrom.x - 0.3) * t,
-              0,
+              bike.pos.y * t,
               this.boardingFrom.z + (seat2.z - this.boardingFrom.z) * t,
             );
             this.rig2.group.rotation.y = bike.yaw + this.rig2.yawOffset;
@@ -574,11 +572,11 @@ export class NightController {
         if (plan && this.rig) {
           // seat follows the bike
           const seat = this.seatWorld();
-          this.rig.group.position.set(seat.x, 0, seat.z);
+          this.rig.group.position.set(seat.x, bike.pos.y, seat.z);
           this.rig.group.rotation.y = bike.yaw + this.rig.yawOffset;
           if (this.rig2) {
             const seat2 = this.seatWorld(0.16);
-            this.rig2.group.position.set(seat2.x, 0, seat2.z);
+            this.rig2.group.position.set(seat2.x, bike.pos.y, seat2.z);
             this.rig2.group.rotation.y = bike.yaw + this.rig2.yawOffset;
           }
 
@@ -602,7 +600,7 @@ export class NightController {
           if (anom && this.escalate > 0) {
             this.escalate = Math.min(1, this.escalate + dt * 0.02); // slow boil
           }
-          const camWorld = this.d.scene.position.clone().set(bike.pos.x, PLAYER.camHeight, bike.pos.z);
+          const camWorld = this.d.scene.position.clone().set(bike.pos.x, bike.pos.y + PLAYER.camHeight, bike.pos.z);
           this.rig.update(dt, this.escalate, camWorld, anom);
           this.rig2?.update(dt, this.escalate * 0.8, camWorld, anom);
 
@@ -698,7 +696,6 @@ export class NightController {
       night: this.cfgN,
       clockMin: this.clockMin,
       street: this.streetName,
-      speedKmh: Math.abs(bike.speed) * 3.6,
       deadlineSec: this.deadlineActive ? Math.max(0, this.deadlineLeft) : null,
     });
     const hh = Math.floor(this.clockMin / 60) % 24;

@@ -76,7 +76,7 @@ export const SCORE = {
 } as const;
 
 export const PLAYER = {
-  maxSpeed: 13.5, // m/s ≈ 48 km/h
+  maxSpeed: 80 / 3.6, // m/s
   maxReverse: -3,
   accel: 5.5,
   brakeDecel: 11,

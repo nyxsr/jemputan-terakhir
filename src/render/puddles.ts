@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { RoadData } from '../types';
 import { roadHalfWidth } from '../world/city';
+import { addSpatialMesh } from '../world/spatial';
 
 const PUDDLE_LAYER = 4;
 
@@ -68,6 +69,7 @@ export class PuddleReflections {
     private readonly scene: THREE.Scene,
     private readonly renderer: THREE.WebGLRenderer,
     roads: RoadData[],
+    spatial = true,
   ) {
     this.group.name = 'puddles';
     const geo = this.buildGeometry(roads);
@@ -85,9 +87,9 @@ export class PuddleReflections {
     });
     const mesh = new THREE.Mesh(geo, this.mat);
     mesh.renderOrder = 3;
-    mesh.frustumCulled = false;
-    mesh.layers.set(PUDDLE_LAYER);
-    this.group.add(mesh);
+    if (spatial) addSpatialMesh(this.group, mesh);
+    else this.group.add(mesh);
+    for (const cell of this.group.children) cell.layers.set(PUDDLE_LAYER);
     scene.add(this.group);
   }
 
@@ -159,10 +161,17 @@ export class PuddleReflections {
     return g;
   }
 
+  setPerformance(enabled: boolean): void {
+    const size = enabled ? 256 : 512;
+    this.rt.setSize(size, size);
+    this.mirrorCam.far = enabled ? 340 : 1100;
+    this.mirrorCam.updateProjectionMatrix();
+  }
+
   /** Place the mirrored camera and (at half rate) refresh the shared reflection. */
-  update(camera: THREE.PerspectiveCamera, time: number, frame: number): void {
+  update(camera: THREE.PerspectiveCamera, time: number, frame: number, interval = 2): void {
     this.mat.uniforms.uTime.value = time;
-    if (frame % 2 !== 0) return;
+    if (frame % interval !== 0) return;
     const p = camera.position;
     this.mirrorCam.position.set(p.x, -p.y, p.z);
     this.mirrorCam.rotation.set(-camera.rotation.x, camera.rotation.y, -camera.rotation.z, 'YXZ');

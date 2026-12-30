@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { PLAYER } from '../constants';
+
+export const HEADLIGHT_LENS = new THREE.Vector3(0, 0.82, -0.875);
 
 export interface BikeHead {
   group: THREE.Group;
@@ -32,7 +35,7 @@ export function buildBikeHead(mirrorTexture: THREE.Texture): BikeHead {
   const matDark = std(0x101216, 0.6, 0.2);
   const matGrip = std(0x191c22, 0.9, 0.0);
   const matHousing = std(0x14161a, 0.45, 0.35);
-  const matLens = new THREE.MeshBasicMaterial({ color: 0xfff3d8 });
+  const matLens = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.5, 2.2, 1.7) });
   const matSignal = new THREE.MeshBasicMaterial({ color: 0xd98a1f });
   const matCap = std(0x8a8f96, 0.3, 0.8);
   const matSticker = std(0xd9c98a, 0.7, 0.0);
@@ -87,66 +90,48 @@ export function buildBikeHead(mirrorTexture: THREE.Texture): BikeHead {
     group.add(endCap);
   }
 
-  // ---- central analog speedometer (live needle) ----
-  const clusterHousing = new THREE.Mesh(new THREE.CylinderGeometry(0.078, 0.088, 0.05, 18), matHousing);
-  clusterHousing.rotation.x = Math.PI / 2;
-  clusterHousing.position.set(0, 1.25, -0.71);
-  group.add(clusterHousing);
+  // The face tilts toward the rider and anchors to the center of the handlebar.
+  const cluster = new THREE.Group();
+  cluster.position.set(0, 1.18, -0.67);
+  cluster.rotation.x = -0.68;
+  group.add(cluster);
+  cluster.add(new THREE.Mesh(new THREE.BoxGeometry(0.246, 0.134, 0.058), matHousing));
 
   const speedoCanvas = document.createElement('canvas');
-  speedoCanvas.width = 64;
-  speedoCanvas.height = 64;
+  speedoCanvas.width = 256;
+  speedoCanvas.height = 128;
   const sctx = speedoCanvas.getContext('2d')!;
   const speedoTex = new THREE.CanvasTexture(speedoCanvas);
   speedoTex.colorSpace = THREE.SRGBColorSpace;
-  speedoTex.magFilter = THREE.NearestFilter;
+  const maxKmh = Math.round(PLAYER.maxSpeed * 3.6);
+  let lastSpeed = -1;
 
   const drawSpeedo = (kmh: number): void => {
-    const cx = 32;
-    const cy = 32;
-    sctx.fillStyle = '#101216';
-    sctx.fillRect(0, 0, 64, 64);
-    sctx.fillStyle = '#ece7da';
-    sctx.beginPath();
-    sctx.arc(cx, cy, 22, 0, Math.PI * 2);
-    sctx.fill();
-    // ticks every 30° from 135° to 405°
-    sctx.strokeStyle = '#22262c';
-    sctx.lineWidth = 1.5;
-    for (let i = 0; i <= 9; i++) {
-      const a = ((135 + i * 30) * Math.PI) / 180;
-      sctx.beginPath();
-      sctx.moveTo(cx + Math.cos(a) * 17, cy + Math.sin(a) * 17);
-      sctx.lineTo(cx + Math.cos(a) * 20, cy + Math.sin(a) * 20);
-      sctx.stroke();
-    }
-    // digital window
-    sctx.fillStyle = '#0c1210';
-    sctx.fillRect(cx - 9, cy + 6, 18, 10);
-    sctx.fillStyle = '#2fbf71';
-    sctx.font = '7px monospace';
+    const speed = Math.round(kmh);
+    if (speed === lastSpeed) return;
+    lastSpeed = speed;
+    sctx.fillStyle = '#0a1512';
+    sctx.fillRect(0, 0, 256, 128);
     sctx.textAlign = 'center';
-    sctx.fillText(String(Math.round(kmh)).padStart(2, '0'), cx, cy + 13.5);
-    // needle: 0 km/h at 135°, 80 km/h at 405° (=45°)
-    const na = ((135 + Math.min(80, kmh) / 80 * 270) * Math.PI) / 180;
-    sctx.strokeStyle = '#c22a2a';
-    sctx.lineWidth = 2.4;
-    sctx.beginPath();
-    sctx.moveTo(cx - Math.cos(na) * 3, cy - Math.sin(na) * 3);
-    sctx.lineTo(cx + Math.cos(na) * 15, cy + Math.sin(na) * 15);
-    sctx.stroke();
-    sctx.fillStyle = '#22262c';
-    sctx.beginPath();
-    sctx.arc(cx, cy, 2.4, 0, Math.PI * 2);
-    sctx.fill();
+    sctx.fillStyle = '#b0d7be';
+    sctx.font = 'bold 78px monospace';
+    sctx.fillText(String(speed).padStart(2, '0'), 100, 83);
+    sctx.font = '24px monospace';
+    sctx.fillText('km/j', 203, 81);
+    sctx.fillStyle = '#254438';
+    sctx.fillRect(20, 100, 216, 9);
+    sctx.fillStyle = '#78e3a6';
+    sctx.fillRect(20, 100, 216 * Math.min(1, speed / maxKmh), 9);
     speedoTex.needsUpdate = true;
   };
   drawSpeedo(0);
 
-  const clusterFace = new THREE.Mesh(new THREE.CircleGeometry(0.06, 20), new THREE.MeshBasicMaterial({ map: speedoTex }));
-  clusterFace.position.set(0, 1.252, -0.685);
-  clusterFace.rotation.x = -0.2;
-  group.add(clusterFace);
+  const clusterFace = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.226, 0.113),
+    new THREE.MeshBasicMaterial({ map: speedoTex }),
+  );
+  clusterFace.position.z = 0.03;
+  cluster.add(clusterFace);
 
   // ---- mirrors mounted at the panel ends ----
   for (const sx of [-1, 1]) {
@@ -240,20 +225,14 @@ export function buildBikeHead(mirrorTexture: THREE.Texture): BikeHead {
   sticker.rotation.y = -0.16;
   group.add(sticker);
 
-  const lens = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.1, 0.02), matLens);
-  lens.position.set(0, 0.78, -0.865);
+  const lens = new THREE.Mesh(new THREE.BoxGeometry(0.23, 0.092, 0.026), matLens);
+  lens.position.copy(HEADLIGHT_LENS);
   group.add(lens);
   for (const sx of [-1, 1]) {
     const signal = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.04, 0.02), matSignal);
     signal.position.set(sx * 0.13, 0.72, -0.855);
     group.add(signal);
   }
-
-  // ---- inner top wing panel (dark shape silhouetted against the sky) ----
-  const topWing = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.18, 0.02), matBody);
-  topWing.position.set(0, 1.38, -0.82);
-  topWing.rotation.x = -0.55;
-  group.add(topWing);
 
   return { group, phoneScreenMat, phoneScreenCanvas: cnv, phoneScreenTex: phoneTex, drawSpeedo };
 }

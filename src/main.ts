@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { NIGHT_COUNT, PLAYER } from './constants';
+import { mulberry32 } from './rng';
 import { AudioSynth } from './audio/synth';
 import { Ambient } from './game/ambient';
 import { NightController, type NightResult } from './game/night';
@@ -11,7 +12,8 @@ import { Screens, type NightStats } from './ui/screens';
 import type { ArchId } from './types';
 import { City } from './world/city';
 import { loadCityData } from './world/cityData';
-import { buildGraph, snapNode } from './world/graph';
+import { buildGraph, pathPoints, routePath, snapNode } from './world/graph';
+import { NightBenchmark } from './game/benchmark';
 import { MiniMap } from './world/minimap';
 import { SkyEnvironment } from './render/sky';
 import { PostFX } from './render/post';
@@ -21,6 +23,7 @@ import { HeadlightBeam, LampGlowPool, VolumetricFogPass } from './render/volumet
 import { sssUniforms } from './render/sss';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 
+const GRAPHICS_KEY = 'jt-graphics';
 const BEST_KEY = 'jemputan-terakhir-best';
 
 function bestScore(): number {
@@ -34,8 +37,13 @@ function saveBest(score: number): void {
 
 async function boot(): Promise<void> {
   const params = new URLSearchParams(location.search);
+  const benchmark = params.has('benchmark');
+  const seed = benchmark ? 499125 : undefined;
+  let performancePreset = (params.get('quality') ?? localStorage.getItem(GRAPHICS_KEY)) === 'performance';
+  const pixelRatio = () => Math.min(window.devicePixelRatio, performancePreset ? 1 : 1.75) * (performancePreset ? 0.82 : 1);
+  let state: 'title' | 'playing' | 'paused' | 'ended' = 'title';
   const input = new Input();
-  input.attach();
+  input.attach(() => state === 'playing');
   const audio = new AudioSynth();
   const hud = new Hud();
   const phone = new PhoneUI(document.getElementById('phone')!);
@@ -49,17 +57,20 @@ async function boot(): Promise<void> {
   }
   const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
   renderer.setSize(window.innerWidth, window.innerHeight);
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+  renderer.setPixelRatio(pixelRatio());
+  renderer.info.autoReset = false;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.2;
   renderer.shadowMap.enabled = true;
+  renderer.shadowMap.autoUpdate = false;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   document.getElementById('app')!.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
   // fog is darkness with sodium dust in it — never brighter than the lamps
-  scene.fog = new THREE.FogExp2(0x0e0a07, 0.0023);
+  const distanceFog = new THREE.FogExp2(0x0e0a07, 0.0023);
+  scene.fog = distanceFog;
 
   // Light purity: the only scene light sources are street lamps, the bike's
   // lamps, and lit building windows/signs. The moon stays a sky object but its
@@ -86,8 +97,10 @@ async function boot(): Promise<void> {
   scene.add(moonlight);
   scene.add(moonlight.target);
 
-  const city = new City(data, {
+  const city = await City.create(data, {
     sidewalks: !params.has('nosidewalk'),
+    spatial: !params.has('nospatial'),
+    occlusion: params.has('occlusion'),
     props: !params.has('noinst'),
     displacement: !params.has('nodisp'),
     emissiveFx: !params.has('noemissive'),
@@ -96,6 +109,7 @@ async function boot(): Promise<void> {
     onSimKnock: (i01) => audio.knock(i01),
   });
   scene.add(city.group);
+  city.attachOcclusion(scene);
   const graph = buildGraph(data.roads);
 
   const spawnSnap = snapNode(graph, 0, 0, 150) ?? 0;
@@ -112,6 +126,10 @@ async function boot(): Promise<void> {
 
   const bike = new Bike(spawn.x, spawn.z, 0, window.innerWidth / window.innerHeight);
   scene.add(bike.group);
+  const workSite = benchmark ? city.nearestWorkSite(spawn.x, spawn.z) : undefined;
+  const workNode = workSite ? snapNode(graph, workSite.x, workSite.z, 60) : null;
+  const route = workNode !== null ? routePath(graph, workNode, spawnSnap) : null;
+  const benchmarkDrive = route && route.length >= 2 ? new NightBenchmark(pathPoints(graph, route)) : null;
 
   const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 1400);
   camera.rotation.order = 'YXZ';
@@ -122,12 +140,11 @@ async function boot(): Promise<void> {
   const post = new PostFX(renderer, scene, camera);
   post.fogUniforms.uFogColor.value.setRGB(0.026, 0.020, 0.013);
   post.fogUniforms.uMoonTint.value.multiplyScalar(0.55);
-  const puddles = new PuddleReflections(scene, renderer, data.roads);
+  const puddles = new PuddleReflections(scene, renderer, data.roads, !params.has('nospatial'));
   const particles = new GPUParticles(scene);
   const lampGlow = new LampGlowPool(scene, 10);
   const headBeam = new HeadlightBeam(scene);
   if (params.has('nobeam')) headBeam.setVisible(false);
-  post.motionBlur.track(bike.group);
   // dev helpers: bisect the post pipeline (?plain | ?nofog | ?nobloom | ?noblur | ?nopud)
   const PLAIN = params.has('plain');
   if (params.has('nofog')) post.composer.passes.find((p) => p instanceof VolumetricFogPass)!.enabled = false;
@@ -142,13 +159,12 @@ async function boot(): Promise<void> {
   phone.attachMap(miniMap);
   phone.attachPhoneScreen(bike.phoneScreen.canvas, bike.phoneScreen.tex);
 
-  const ambient = new Ambient(scene, audio, () => Math.random());
+  const ambient = new Ambient(scene, audio, seed === undefined ? Math.random : mulberry32(seed));
   let night = new NightController({
     scene, city, graph, bike, hud, phone, audio, ambient, spawn,
     forceArch: (params.get('anom') as ArchId | null) || null,
   });
 
-  let state: 'title' | 'playing' | 'paused' | 'ended' = 'title';
   let currentNight = 1;
 
   function unlockedMax(): number {
@@ -188,26 +204,55 @@ async function boot(): Promise<void> {
     ],
   };
 
+  function applyGraphics(): void {
+    renderer.setPixelRatio(pixelRatio());
+    camera.far = performancePreset ? 500 : 1400;
+    camera.updateProjectionMatrix();
+    distanceFog.density = performancePreset ? 0.0046 : 0.0023;
+    const moonShadowSize = performancePreset ? 1024 : 2048;
+    if (moonlight.shadow.mapSize.x !== moonShadowSize) {
+      moonlight.shadow.map?.dispose();
+      moonlight.shadow.map = null;
+      moonlight.shadow.mapSize.setScalar(moonShadowSize);
+    }
+    puddles.setPerformance(performancePreset);
+    post.setSize(window.innerWidth, window.innerHeight, performancePreset);
+    city.setBakedLighting(performancePreset && !params.has('nobake'));
+  }
+
+  function graphicsChoice() {
+    return {
+      performance: performancePreset,
+      onChange: (enabled: boolean) => {
+        performancePreset = enabled;
+        localStorage.setItem(GRAPHICS_KEY, enabled ? 'performance' : 'default');
+        applyGraphics();
+      },
+    };
+  }
+
+  applyGraphics();
+
   function showTitle(): void {
     const max = unlockedMax();
     const nights = Array.from({ length: NIGHT_COUNT }, (_, i) => ({ n: i + 1, unlocked: i + 1 <= max }));
-    screens.showTitle(nights, bestScore(), (n) => startNight(n, true));
+    screens.showTitle(nights, bestScore(), (n) => startNight(n, true), graphicsChoice());
   }
 
   function startNight(n: number, withInterlude: boolean): void {
     currentNight = Math.max(1, Math.min(NIGHT_COUNT, n));
     audio.unlock();
     phone.open();
-    bike.reset(spawn.x, spawn.z, 0);
+    bike.reset(spawn.x, spawn.z, 0, city.groundHeightAt(spawn.x, spawn.z));
     city.resetSimReady(); // kerucut/kardus/karung kembali ke tempat semula
     state = 'playing';
     if (withInterlude) {
       screens.showInterlude(INTERLUDES[currentNight] ?? INTERLUDES[1], () => {
         screens.hideAll();
-        night.begin(currentNight); // mulai hitungan mundur setelah interlude ditutup
+        night.begin(currentNight, seed); // mulai hitungan mundur setelah interlude ditutup
       });
     } else {
-      night.begin(currentNight);
+      night.begin(currentNight, seed);
       screens.hideAll();
     }
   }
@@ -248,7 +293,7 @@ async function boot(): Promise<void> {
   }
 
   showTitle();
-  if (params.has('skipmenu')) {
+  if (params.has('skipmenu') || benchmark) {
     startNight(Number(params.get('night') ?? 1) || 1, false); // dev helper: ?skipmenu (&night=2..5)
   }
   if (params.has('maptab')) {
@@ -262,7 +307,7 @@ async function boot(): Promise<void> {
     bike.camHeightOverride = 18;
     bike.camPitchOverride = -1.1;
   }
-  if (params.has('debug')) {
+  if (params.has('debug') || benchmark) {
     document.getElementById('debug')!.classList.remove('hidden');
   }
   if (params.has('drive')) {
@@ -275,7 +320,7 @@ async function boot(): Promise<void> {
     bike.mirrorCamera.aspect = camera.aspect;
     bike.mirrorCamera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);
-    post.setSize(window.innerWidth, window.innerHeight);
+    applyGraphics();
   });
 
   window.addEventListener('keydown', (e) => {
@@ -285,13 +330,27 @@ async function boot(): Promise<void> {
   });
 
   const clock = new THREE.Clock();
-  let mirrorTick = 0;
   let debugTimer = 0;
   let fps = 60;
+  const trackedMotionRoots = new Set<THREE.Object3D>();
+  const benchmarkTotals = { frames: 0, calls: 0, triangles: 0, renderMs: 0 };
+  if (benchmark) Object.assign(window, {
+    jtBenchmark: () => ({
+      frames: benchmarkTotals.frames,
+      calls: Math.round(benchmarkTotals.calls / Math.max(1, benchmarkTotals.frames - 100)),
+      triangles: Math.round(benchmarkTotals.triangles / Math.max(1, benchmarkTotals.frames - 100)),
+      cpuMs: Number((benchmarkTotals.renderMs / Math.max(1, benchmarkTotals.frames - 100)).toFixed(2)),
+      x: Math.round(bike.pos.x), z: Math.round(bike.pos.z), phase: night.debugPhase,
+      route: benchmarkDrive ? 'work-site-to-spawn' : 'pickup',
+      simulatedMeters: Math.round(benchmarkDrive?.distance ?? 0),
+    }),
+  });
   let frame = 0;
 
   const frameStep = (rawDt: number, clamp = true): void => {
-    const dt = clamp ? Math.min(0.05, rawDt) : rawDt;
+    const frameStart = benchmark ? performance.now() : 0;
+    renderer.info.reset();
+    const dt = benchmark ? 1 / 30 : clamp ? Math.min(0.05, rawDt) : rawDt;
     if (input.consumeTab() && state === 'playing') phone.toggle();
     if (input.consumeEsc()) {
       if (state === 'playing') {
@@ -305,7 +364,7 @@ async function boot(): Promise<void> {
             phone.close();
             showTitle();
           },
-        });
+        }, graphicsChoice());
       } else if (state === 'paused') {
         state = 'playing';
         screens.hidePause();
@@ -313,7 +372,7 @@ async function boot(): Promise<void> {
     }
 
     if (state === 'playing') {
-      if (AUTOTEST) {
+      if (AUTOTEST || benchmark) {
         const o = night.debugOrder;
         if (night.debugPhase === 'popup') {
           if (WANT_ANOM && o && o.kind === 'normal') night.debugReject();
@@ -324,12 +383,16 @@ async function boot(): Promise<void> {
           bike.pos.z = o.pickup.z;
         }
       }
-      bike.setLookBack(input.isDown('KeyE') || LOOK, dt);
+      if (benchmarkDrive && benchmarkTotals.frames < 280 && night.debugPhase === 'delivery') {
+        benchmarkDrive.advance(bike, dt);
+      }
+      const lookBack = input.isDown('KeyE') || LOOK || (benchmark && benchmarkTotals.frames >= 235 && benchmarkTotals.frames < 265);
+      bike.setLookBack(lookBack, dt);
       const fHold = input.updateFHold(dt);
       const hit = bike.update(dt, input, city);
       if (hit) audio.thud();
       night.noteFrame(dt);
-      night.update(dt, input.isDown('KeyE') || LOOK, fHold);
+      night.update(dt, lookBack, fHold);
       if (night.finished && night.result) onNightEnd(night.result);
       audio.engineSet(bike.speed, input.isDown('KeyW') ? 1 : 0);
       bike.setPhoneLit(phone.isOpen);
@@ -344,10 +407,8 @@ async function boot(): Promise<void> {
     );
     // road "breathing" follows the same mid-ride event signal as the fog
     city.setDisplacementBoost(params.has('nodisp') ? 0 : night.fogBoost01, post.elapsed);
-    headBeam.sync(bike.group, post.elapsed);
-    // SSS light = the headlight (updated once; every skin material reads it)
-    bike.group.updateMatrixWorld();
-    sssUniforms.uSSSLightPos.value.set(0, 0.98, -0.9).applyMatrix4(bike.group.matrixWorld);
+    headBeam.sync(bike.headlight);
+    sssUniforms.uSSSLightPos.value.copy(headBeam.mesh.position);
 
     const pose = bike.cameraPose();
     camera.position.copy(pose.pos);
@@ -360,32 +421,41 @@ async function boot(): Promise<void> {
     const time = post.elapsed;
     lampGlow.update(city.nearbyLamps(bike.pos.x, bike.pos.z), time);
     particles.update(time, camera.position);
-    if (!NO_PUD) puddles.update(camera, time, frame++);
+    const renderFrame = frame++;
+    if (!NO_PUD) puddles.update(camera, time, renderFrame, performancePreset ? 4 : 2);
 
-    // per-object motion blur: bike + any mounted passenger
-    const active = new Set<THREE.Object3D>([bike.group, ...night.passengerRoots]);
-    for (const root of active) post.motionBlur.track(root);
-    post.motionBlur.prune(active);
+    // Keep the first-person cockpit sharp. Only passenger rigs get motion blur.
+    trackedMotionRoots.clear();
+    night.collectPassengerRoots(trackedMotionRoots);
+    for (const root of trackedMotionRoots) post.motionBlur.track(root);
+    post.motionBlur.prune(trackedMotionRoots);
     post.motionBlur.strength = state === 'playing' ? Math.min(1, Math.abs(bike.speed) / PLAYER.maxSpeed) : 0;
 
+    renderer.shadowMap.needsUpdate = true;
     if (PLAIN) renderer.render(scene, camera);
     else post.render(dt, { fogBoost: night.fogBoost01, fogDensity: 0.0034 });
 
-    // rearview mirror pass (skip while paused/title to save GPU)
-    if (state === 'playing') {
-      mirrorTick ^= 1;
-      if (mirrorTick === 0) {
-        bike.placeMirrorCam(pose, bike.yaw);
-        renderer.setRenderTarget(bike.mirrorTarget);
-        renderer.render(scene, bike.mirrorCamera);
-        renderer.setRenderTarget(null);
-      }
+    // The two reflection passes land on different frames to avoid GPU spikes.
+    const mirrorFrame = performancePreset ? renderFrame % 4 === 2 : renderFrame % 2 === 1;
+    if (state === 'playing' && mirrorFrame) {
+      bike.placeMirrorCam(pose, bike.yaw);
+      renderer.setRenderTarget(bike.mirrorTarget);
+      renderer.render(scene, bike.mirrorCamera);
+      renderer.setRenderTarget(null);
     }
 
     phone.updateMaps({ x: bike.pos.x, z: bike.pos.z, yaw: bike.yaw }, clock.elapsedTime);
 
     debugTimer -= dt;
-    fps = fps * 0.95 + (1 / Math.max(dt, 1e-4)) * 0.05;
+    fps = fps * 0.95 + (1 / Math.max(rawDt, 1e-4)) * 0.05;
+    if (benchmark && benchmarkTotals.frames < 280) {
+      benchmarkTotals.frames++;
+      if (benchmarkTotals.frames > 100) {
+        benchmarkTotals.calls += renderer.info.render.calls;
+        benchmarkTotals.triangles += renderer.info.render.triangles;
+        benchmarkTotals.renderMs += performance.now() - frameStart;
+      }
+    }
     if (debugTimer <= 0) {
       debugTimer = 0.25;
       const dbg = document.getElementById('debug');

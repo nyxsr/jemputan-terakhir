@@ -7,7 +7,6 @@ export interface HudState {
   night: number;
   clockMin: number;
   street: string;
-  speedKmh: number;
   deadlineSec: number | null;
 }
 
@@ -23,7 +22,6 @@ export class Hud {
   private readonly clockEl: HTMLElement;
   private readonly deadlineEl: HTMLElement;
   private readonly streetEl: HTMLElement;
-  private readonly speedEl: HTMLElement;
   private readonly promptEl: HTMLElement;
 
   constructor() {
@@ -52,10 +50,9 @@ export class Hud {
 
     const street = document.createElement('div');
     street.className = 'street-chip';
-    street.innerHTML = `<b id="hudStreet"></b><span class="kmh" id="hudSpeed"></span>`;
+    street.innerHTML = `<b id="hudStreet"></b>`;
     document.body.appendChild(street);
     this.streetEl = document.getElementById('hudStreet')!;
-    this.speedEl = document.getElementById('hudSpeed')!;
     this.promptEl = document.getElementById('prompt')!;
   }
 
@@ -78,7 +75,6 @@ export class Hud {
       this.deadlineEl.classList.add('hidden');
     }
     this.streetEl.textContent = s.street || 'Jalan tidak dikenal';
-    this.speedEl.textContent = `${Math.round(s.speedKmh)} km/j`;
   }
 
   prompt(text: string | null): void {

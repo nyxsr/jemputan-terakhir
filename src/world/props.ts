@@ -1,3 +1,6 @@
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { applyFacadeTrims } from '../render/cityLighting';
+import { pointProximity, addSpatialInstances, addSpatialMesh } from './spatial';
 import * as THREE from 'three';
 import type { RoadData } from '../types';
 
@@ -24,6 +27,7 @@ export interface PropsContext {
   roofSpots: { x: number; z: number; y: number }[];
   lamps: { x: number; z: number }[];
   emissiveFx: boolean;
+  spatial?: boolean;
 }
 
 interface Xform {
@@ -82,22 +86,19 @@ function instanced(geo: THREE.BufferGeometry, mat: THREE.Material, xforms: Xform
 export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE.Group; update(time: number): void } {
   const group = new THREE.Group();
   const { rand, curbH, sidewalkW } = ctx;
-  const nearLamp = (x: number, z: number, r: number): boolean => {
-    for (const l of ctx.lamps) {
-      if ((l.x - x) * (l.x - x) + (l.z - z) * (l.z - z) < r * r) return true;
-    }
-    return false;
+  const addInstances = (mesh: THREE.InstancedMesh, padding = 0): void => {
+    if (ctx.spatial !== false) addSpatialInstances(group, mesh, padding);
+    else group.add(mesh);
   };
+  const nearLamp = pointProximity(ctx.lamps);
 
   // ---------- placement walks ----------
   const trees: Xform[] = [];
   const treeCanopies: Xform[] = [];
   const treeTints: number[] = [];
-  const treePts: { x: number; z: number }[] = [];
   const debris: [Xform[], Xform[], Xform[], Xform[]] = [[], [], [], []];
   const debrisTints: number[][] = [[], [], [], []];
   const kiosBody: Xform[] = [];
-  const kiosAwning: Xform[] = [];
   const kiosSign: Xform[] = [];
   const kiosSignTint: number[][] = [];
   const kiosGlow: Xform[] = [];
@@ -151,7 +152,6 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
           if (nearLamp(kx, kz, 3.0)) continue;
           kiosBody.push({ x: kx, y: curbH, z: kz, rotY: yaw, s: 1 });
           const lit = ctx.emissiveFx && rand(r.i * 211 + i * 13 + kiosBody.length * 7) < 0.55;
-          kiosAwning.push({ x: kx, y: curbH, z: kz, rotY: yaw, s: 1 });
           if (lit) {
             const c = KIOS_SIGNS[Math.floor(rand(r.i * 307 + kiosBody.length * 11) * KIOS_SIGNS.length) % KIOS_SIGNS.length];
             const boost = 1.5 + rand(r.i * 401 + kiosBody.length) * 1.3;
@@ -199,7 +199,6 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
           });
           const tintIdx = rand(r.i * 61 + trees.length * 5) < 0.08 ? 4 : Math.floor(rand(trees.length * 3) * 4) % 4;
           treeTints.push(TREE_GREENS[tintIdx]);
-          treePts.push({ x: tx, z: tz });
         }
       }
 
@@ -285,43 +284,50 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
     trunkGeo.translate(0, 1.25, 0);
     const trunks = instanced(trunkGeo, trunkMat, trees);
     trunks.castShadow = true;
-    group.add(trunks);
+    addInstances(trunks);
     const canopyGeo = new THREE.IcosahedronGeometry(1.2, 1);
     canopyGeo.translate(0, 3.25, 0);
     const canopies = instanced(canopyGeo, canopyMat, treeCanopies, treeTints);
     canopies.castShadow = true;
-    group.add(canopies);
+    addInstances(canopies, 0.5);
   }
 
   if (kiosBody.length) {
-    const kiosMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.92, metalness: 0.02 });
-    const bodyGeo = new THREE.BoxGeometry(1.9, 1.9, 1.25);
-    bodyGeo.translate(0, 0.95, 0);
-    const bodies = instanced(bodyGeo, kiosMat, kiosBody, KIOS_BODIES);
-    bodies.castShadow = true;
-    bodies.receiveShadow = true;
-    group.add(bodies);
-
-    const awningGeo = new THREE.BoxGeometry(2.05, 0.05, 0.95);
-    awningGeo.rotateX(-0.42);
-    awningGeo.translate(0, 1.98, 0.66);
-    const awnings = instanced(awningGeo, new THREE.MeshStandardMaterial({ color: 0x5a4a3a, roughness: 0.95 }), kiosAwning);
-    awnings.castShadow = true;
-    group.add(awnings);
+    const kiosMat = new THREE.MeshStandardMaterial({
+      vertexColors: true, roughness: 0.94, metalness: 0.02,
+    });
+    applyFacadeTrims(kiosMat, true);
+    const bodyGeo = new THREE.BoxGeometry(1.9, 1.9, 1.25).translate(0, 0.95, 0);
+    const awningGeo = new THREE.BoxGeometry(2.05, 0.05, 0.95)
+      .rotateX(-0.42).translate(0, 1.98, 0.66);
+    const awningTint = new THREE.Color(0x5a4a3a);
+    for (const [geo, fixed] of [[bodyGeo, false], [awningGeo, true]] as const) {
+      const count = geo.getAttribute('position').count;
+      const colors = new Float32Array(count * 3).fill(1);
+      if (fixed) for (let i = 0; i < count; i++) awningTint.toArray(colors, i * 3);
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      geo.setAttribute('aFixedTrimTint', new THREE.BufferAttribute(new Float32Array(count).fill(Number(fixed)), 1));
+    }
+    const kioskGeo = mergeGeometries([bodyGeo, awningGeo])!;
+    bodyGeo.dispose();
+    awningGeo.dispose();
+    const kiosks = instanced(kioskGeo, kiosMat, kiosBody, KIOS_BODIES);
+    kiosks.castShadow = kiosks.receiveShadow = true;
+    addInstances(kiosks);
 
     const signMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
     const signGeo = new THREE.BoxGeometry(1.55, 0.4, 0.07);
     signGeo.translate(0, 2.3, 0.58);
     const signs = instanced(signGeo, signMat, kiosSign, kiosSignTint);
     signs.renderOrder = 1;
-    group.add(signs);
+    addInstances(signs);
 
     if (kiosGlow.length) {
       // warm interior glow spilling from the stall front
       const glowMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.6, 1.05, 0.5), transparent: true, opacity: 0.85 });
       const glowGeo = new THREE.PlaneGeometry(1.5, 0.9);
       glowGeo.translate(0, 1.05, 0.64);
-      group.add(instanced(glowGeo, glowMat, kiosGlow));
+      addInstances(instanced(glowGeo, glowMat, kiosGlow));
     }
   }
 
@@ -350,7 +356,8 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
       blending: THREE.AdditiveBlending, depthWrite: false,
     }));
     mesh.renderOrder = 2;
-    group.add(mesh);
+    if (ctx.spatial !== false) addSpatialMesh(group, mesh);
+    else group.add(mesh);
   }
 
   if (debris.some((d) => d.length)) {
@@ -366,7 +373,7 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
     ];
     for (let k = 0; k < 4; k++) {
       if (!debris[k].length) continue;
-      group.add(instanced([bottleGeo, canGeo, cardGeo, crumpleGeo][k], mats[k], debris[k], debrisTints[k]));
+      addInstances(instanced([bottleGeo, canGeo, cardGeo, crumpleGeo][k], mats[k], debris[k], debrisTints[k]));
     }
   }
 
@@ -375,14 +382,14 @@ export function buildProps(roads: RoadData[], ctx: PropsContext): { group: THREE
     dishGeo.translate(0, 0.28, 0);
     const dishesMesh = instanced(dishGeo, new THREE.MeshStandardMaterial({ color: 0x8a8f94, roughness: 0.6, metalness: 0.3 }), dishes);
     dishesMesh.castShadow = true;
-    group.add(dishesMesh);
+    addInstances(dishesMesh);
   }
   if (bamboos.length) {
     const bambooGeo = new THREE.CylinderGeometry(0.022, 0.03, 3.6, 4);
     bambooGeo.translate(0, 1.8, 0);
     const bambooMesh = instanced(bambooGeo, new THREE.MeshStandardMaterial({ color: 0x9a8a5c, roughness: 0.9 }), bamboos);
     bambooMesh.castShadow = true;
-    group.add(bambooMesh);
+    addInstances(bambooMesh);
   }
 
   return {

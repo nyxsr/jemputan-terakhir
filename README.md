@@ -47,6 +47,29 @@ pnpm build        # type-check + production bundle
 pnpm screenshot   # headless screenshot via CDP (butuh google-chrome)
 ```
 
+## Benchmark Night 1
+
+Preset **Performance** tersedia di layar judul dan menu jeda. Preset menurunkan resolusi render,
+jarak pandang, serta biaya genangan, spion, dan depth fog. Cahaya lampu jalan statis memakai bake,
+sementara lampu yang berkedip dan lampu motor tetap dinamis.
+
+```bash
+pnpm build
+pnpm preview
+pnpm benchmark 'http://127.0.0.1:4173/?quality=default'
+pnpm benchmark 'http://127.0.0.1:4173/?quality=performance'
+```
+
+Benchmark memakai seed tetap, menaikkan penumpang, lalu berkendara dari kluster perbaikan jalan
+menuju titik awal. Kamera menoleh menjelang akhir. Chrome berjalan pada viewport 960×540 dengan
+DPR 1. Set `CHROME_BIN` jika Chrome terpasang di lokasi lain. Output JSON mencatat waktu siap
+bermain, median dan p95 frame time, GPU yang digunakan, serta rata-rata draw call dan segitiga
+seluruh pass. Tambahkan angka setelah URL untuk mengubah jumlah pengulangan dari default tiga.
+
+Gunakan `&nospatial` untuk membandingkan batch global dan `&occlusion` untuk menguji occlusion
+culling eksperimental. Tes acuan berjalan pada MacBook Pro 13 inci 2019, Iris Plus 645, RAM 8 GB,
+dan Chrome. Target preset Performance adalah p95 maksimal 22,2 ms dan median sekitar 16,7 ms.
+
 ## Kontrol
 
 | Tombol | Aksi |

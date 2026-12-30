@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { pointProximity, renderCell } from './spatial';
 import type { RoadData } from '../types';
 import { CONE_FRAG, CONE_VERT } from '../render/volumetric';
 
@@ -23,7 +23,7 @@ import { CONE_FRAG, CONE_VERT } from '../render/volumetric';
  * &nosim  : matikan seluruh modul ini (via City opts)
  */
 
-const BASE = '/assets/simready/';
+const BASE = `${import.meta.env.BASE_URL}assets/simready/`;
 
 export interface SimReadyContext {
   /** deterministic hash → [0,1) */
@@ -35,6 +35,7 @@ export interface SimReadyContext {
   addRectCollider(ring: number[][], minX: number, maxX: number, minZ: number, maxZ: number): void;
   lamps: { x: number; z: number }[];
   emissiveFx: boolean;
+  spatial?: boolean;
 }
 
 export interface SimReadyOptions {
@@ -48,20 +49,18 @@ interface AssetCfg {
   dyn?: boolean;
   radius: number;         // radius tumbukan untuk knock
   tipTilt?: number;       // sudut rebah saat settle (rad) — hanya prop dinamis
-  collider?: { hx: number; hz: number }; // statis: collider ring
-  light?: boolean;        // floodlight
 }
 
 const CFG: Record<string, AssetCfg> = {
   'traffic-cone': { dyn: true, radius: 0.20, tipTilt: Math.PI / 2 * 0.90 },
   'garbage-bag': { dyn: true, radius: 0.34, tipTilt: 0.55 },
   'cardboard-box': { dyn: true, radius: 0.40, tipTilt: Math.PI / 2 * 0.82 },
-  'pallet': { radius: 0.8, collider: { hx: 0.62, hz: 0.42 } },
-  'wooden-stool': { radius: 0.3, collider: { hx: 0.26, hz: 0.26 } },
-  'blue-drum': { radius: 0.38, collider: { hx: 0.34, hz: 0.34 } },
-  'rice-sack': { radius: 0.4, collider: { hx: 0.36, hz: 0.24 } },
-  'scooter': { radius: 0.9, collider: { hx: 0.88, hz: 0.38 } },
-  'floodlight': { radius: 0.5, light: true, collider: { hx: 0.42, hz: 0.42 } },
+  'pallet': { radius: 0.8 },
+  'wooden-stool': { radius: 0.3 },
+  'blue-drum': { radius: 0.38 },
+  'rice-sack': { radius: 0.4 },
+  'scooter': { radius: 0.9 },
+  'floodlight': { radius: 0.5 },
 };
 
 interface Placement {
@@ -71,6 +70,11 @@ interface Placement {
   rotY: number;
   rotZ: number;
   s: number;
+}
+
+interface AssetPart {
+  mesh: THREE.InstancedMesh;
+  local: THREE.Matrix4;
 }
 
 interface DynState {
@@ -88,7 +92,7 @@ interface DynState {
   tilt: number;
   tiltV: number;
   phase: 'idle' | 'fly' | 'rest';
-  mesh: THREE.InstancedMesh | null;
+  batch: { parts: AssetPart[]; index: number } | undefined;
 }
 
 interface FloodSpot {
@@ -195,6 +199,7 @@ export interface SimReadyWorld {
   group: THREE.Group;
   update(dt: number, px: number, pz: number, vx: number, vz: number, time: number): void;
   reset(): void;
+  nearestWorkSite(x: number, z: number): { x: number; z: number } | undefined;
   /** test/inspeksi: state prop dinamis (knock-away) */
   debugDyn(): ReadonlyArray<{ x: number; z: number; y: number; phase: string; homeX: number; homeZ: number }>;
 }
@@ -202,12 +207,7 @@ export interface SimReadyWorld {
 export function buildSimReady(roads: RoadData[], ctx: SimReadyContext, opts: SimReadyOptions): SimReadyWorld {
   const group = new THREE.Group();
   const { rand, curbH, sidewalkW } = ctx;
-  const nearLamp = (x: number, z: number, r: number): boolean => {
-    for (const l of ctx.lamps) {
-      if ((l.x - x) * (l.x - x) + (l.z - z) * (l.z - z) < r * r) return true;
-    }
-    return false;
-  };
+  const nearLamp = pointProximity(ctx.lamps);
 
   const placements = new Map<string, Placement[]>();
   const dynStates: DynState[] = [];
@@ -262,7 +262,7 @@ export function buildSimReady(roads: RoadData[], ctx: SimReadyContext, opts: Sim
           dynStates.push({
             name: 'traffic-cone', idx: placements.get('traffic-cone')!.length - 1,
             home: st, x: cxx, z: czz, y: 0, vx: 0, vz: 0, vy: 0,
-            yaw: st.rotY, yawV: 0, tilt: 0, tiltV: 0, phase: 'idle', mesh: null,
+            yaw: st.rotY, yawV: 0, tilt: 0, tiltV: 0, phase: 'idle', batch: undefined,
           });
         }
 
@@ -321,14 +321,14 @@ export function buildSimReady(roads: RoadData[], ctx: SimReadyContext, opts: Sim
           dynStates.push({
             name: 'cardboard-box', idx: placements.get('cardboard-box')!.length - 1,
             home: st, x: jx, z: jz, y: 0, vx: 0, vz: 0, vy: 0,
-            yaw, yawV: 0, tilt: 0, tiltV: 0, phase: 'idle', mesh: null,
+            yaw, yawV: 0, tilt: 0, tiltV: 0, phase: 'idle', batch: undefined,
           });
         } else if (pick < 0.70) {
           const st = place('garbage-bag', { x: jx, y: curbH - 0.01, z: jz, rotY: yaw, s });
           dynStates.push({
             name: 'garbage-bag', idx: placements.get('garbage-bag')!.length - 1,
             home: st, x: jx, z: jz, y: 0, vx: 0, vz: 0, vy: 0,
-            yaw, yawV: 0, tilt: 0, tiltV: 0, phase: 'idle', mesh: null,
+            yaw, yawV: 0, tilt: 0, tiltV: 0, phase: 'idle', batch: undefined,
           });
         } else if (pick < 0.85) {
           place('wooden-stool', { x: jx, y: curbH, z: jz, rotY: yaw, s });
@@ -383,89 +383,92 @@ export function buildSimReady(roads: RoadData[], ctx: SimReadyContext, opts: Sim
   }
 
   // ---------- mount GLB (async; mesh muncul saat siap) ----------
-  const pairs = new Map<string, { geo: THREE.BufferGeometry; mat: THREE.Material }[]>();
-  const dynMeshes = new Map<string, THREE.InstancedMesh>();
   const tmpM = new THREE.Matrix4();
   const tmpQ = new THREE.Quaternion();
   const tmpE = new THREE.Euler();
   const tmpP = new THREE.Vector3();
   const tmpS = new THREE.Vector3();
   const tmpC = new THREE.Color();
+  const instanceTransform = new THREE.Matrix4();
 
   const composeDyn = (d: DynState): void => {
-    const mesh = d.mesh;
-    if (!mesh) return;
-    const cfg = CFG[d.name];
+    if (!d.batch) return;
     tmpE.set(d.tilt, d.yaw, 0, 'YXZ');
     tmpQ.setFromEuler(tmpE);
     tmpP.set(d.x, d.home.y + d.y, d.z);
-    tmpS.set(d.home.s, d.home.s, d.home.s);
+    tmpS.setScalar(d.home.s);
     tmpM.compose(tmpP, tmpQ, tmpS);
-    mesh.setMatrixAt(d.idx, tmpM);
-    void cfg;
-  };
-
-  const writeHome = (name: string, mesh: THREE.InstancedMesh): void => {
-    const list = placements.get(name) ?? [];
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i];
-      tmpE.set(p.rotZ ?? 0, p.rotY, 0, 'YXZ');
-      tmpQ.setFromEuler(tmpE);
-      tmpP.set(p.x, p.y, p.z);
-      tmpS.set(p.s, p.s, p.s);
-      tmpM.compose(tmpP, tmpQ, tmpS);
-      mesh.setMatrixAt(i, tmpM);
-      const t = 0.86 + rand(i * 37 + name.length * 101) * 0.14; // variasi tint halus
-      tmpC.setRGB(t, t, t * (0.97 + rand(i * 41) * 0.06));
-      mesh.setColorAt(i, tmpC);
+    const { parts, index } = d.batch;
+    for (const { mesh, local } of parts) {
+      mesh.setMatrixAt(index, instanceTransform.multiplyMatrices(tmpM, local));
+      mesh.instanceMatrix.addUpdateRange(index * 16, 16);
+      mesh.instanceMatrix.needsUpdate = true;
+      // The shadow or color pass that next sees this batch rebuilds its bounds.
+      mesh.boundingSphere = null;
     }
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
   };
 
-  const loader = new GLTFLoader();
-  const CAN_LOAD = typeof location !== 'undefined' && typeof fetch === 'function';
-  for (const name of Object.keys(CFG)) {
-    const list = placements.get(name);
-    if (!list || !list.length) continue;
-    if (!CAN_LOAD) continue; // lingkungan test headless: penempatan saja, tanpa fetch
-    loader.load(
-      `${BASE}${name}/model.glb`,
-      (gltf) => {
-        // ekstrak pasangan (geometry, material) dari scene GLB
-        const assetPairs: { geo: THREE.BufferGeometry; mat: THREE.Material }[] = [];
-        gltf.scene.traverse((o) => {
-          const mesh = o as THREE.Mesh;
-          if (!mesh.isMesh) return;
-          const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-          const geo = mesh.geometry;
-          geo.computeBoundingBox();
-          assetPairs.push({ geo, mat });
-        });
-        if (!assetPairs.length) return;
-        pairs.set(name, assetPairs);
-        const tintMats = new Set<THREE.Material>();
-        for (const { geo, mat } of assetPairs) {
-          const std = mat as THREE.MeshStandardMaterial;
-          if (std.envMapIntensity !== undefined) std.envMapIntensity = 0.3; // malam IBL redup
-          const inst = new THREE.InstancedMesh(geo, mat, list.length);
-          inst.castShadow = true;
-          inst.receiveShadow = true;
-          inst.frustumCulled = false;
-          inst.name = `sim-${name}`;
-          writeHome(name, inst);
-          tintMats.add(mat);
-          if (CFG[name].dyn) {
-            inst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-            dynMeshes.set(name, inst);
-            for (const d of dynStates) if (d.name === name) d.mesh = inst;
-          }
-          group.add(inst);
+  const canLoad = typeof location !== 'undefined' && typeof fetch === 'function';
+  if (canLoad && placements.size) {
+    void import('three/examples/jsm/loaders/GLTFLoader.js').then(({ GLTFLoader }) => {
+      const loader = new GLTFLoader();
+      for (const [name, list] of placements) {
+        if (!list.length) continue;
+        const cells = new Map<string, number[]>();
+        for (let i = 0; i < list.length; i++) {
+          const { x, z } = list[i];
+          const key = ctx.spatial === false ? '' : renderCell(x, z);
+          let indices = cells.get(key);
+          if (!indices) cells.set(key, indices = []);
+          indices.push(i);
         }
-      },
-      undefined,
-      (err) => console.warn(`[simready] gagal memuat ${name}:`, err),
-    );
+        loader.load(`${BASE}${name}/model.glb`, (gltf) => {
+          gltf.scene.updateMatrixWorld(true);
+          const dynamic = CFG[name].dyn;
+          const sources: THREE.Mesh[] = [];
+          gltf.scene.traverse((object) => {
+            if (!(object instanceof THREE.Mesh)) return;
+            sources.push(object);
+            const materials = Array.isArray(object.material) ? object.material : [object.material];
+            for (const material of materials) {
+              if (material instanceof THREE.MeshStandardMaterial) material.envMapIntensity = 0.3;
+            }
+          });
+          const states = dynamic ? new Map(dynStates.filter((d) => d.name === name).map((d) => [d.idx, d])) : null;
+          for (const indices of cells.values()) {
+            const parts = sources.map((object): AssetPart => {
+              const mesh = new THREE.InstancedMesh(object.geometry, object.material, indices.length);
+              mesh.castShadow = mesh.receiveShadow = true;
+              mesh.name = `sim-${name}`;
+              mesh.frustumCulled = ctx.spatial !== false;
+              if (dynamic) mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+              const local = object.matrixWorld;
+              for (let i = 0; i < indices.length; i++) {
+                const placement = indices[i];
+                const p = list[placement];
+                tmpE.set(p.rotZ, p.rotY, 0, 'YXZ');
+                tmpQ.setFromEuler(tmpE);
+                tmpP.set(p.x, p.y, p.z);
+                tmpS.setScalar(p.s);
+                mesh.setMatrixAt(i, tmpM.compose(tmpP, tmpQ, tmpS).multiply(local));
+                const tint = 0.86 + rand(placement * 37 + name.length * 101) * 0.14;
+                tmpC.setRGB(tint, tint, tint * (0.97 + rand(placement * 41) * 0.06));
+                mesh.setColorAt(i, tmpC);
+              }
+              group.add(mesh);
+              return { mesh, local };
+            });
+            if (!states) continue;
+            for (let i = 0; i < indices.length; i++) {
+              const state = states.get(indices[i]);
+              if (!state) continue;
+              state.batch = { parts, index: i };
+              if (state.phase !== 'idle') composeDyn(state);
+            }
+          }
+        }, undefined, (err) => console.warn(`[simready] gagal memuat ${name}:`, err));
+      }
+    }).catch((err) => console.warn('[simready] gagal memuat loader:', err));
   }
 
   // ---------- floodlight: lensa + light pool + kerucut + PointLight ----------
@@ -578,12 +581,11 @@ export function buildSimReady(roads: RoadData[], ctx: SimReadyContext, opts: Sim
       const dynEnabled = opts.dyn;
 
       // tumbukan & integrasi dinamis — hanya instance yang sedang bergerak
-      let dirty = false;
       const bikeR = 0.62;
       for (const d of dynStates) {
         if (!dynEnabled) continue;
         const cfg = CFG[d.name];
-        if (d.phase !== 'idle') {
+        if (d.phase === 'fly') {
           // integrasi knock-away (pure stepKnock)
           const settled = stepKnock(d, dt, cfg.tipTilt ?? 1);
           if (settled) {
@@ -591,8 +593,7 @@ export function buildSimReady(roads: RoadData[], ctx: SimReadyContext, opts: Sim
             d.phase = 'rest';
           }
           composeDyn(d);
-          dirty = true;
-        } else {
+        } else if (d.phase === 'idle') {
           // cek tumbukan motor (murah: jarak kuadrat)
           const rr = cfg.radius + bikeR;
           const ddx = d.x - px;
@@ -603,39 +604,48 @@ export function buildSimReady(roads: RoadData[], ctx: SimReadyContext, opts: Sim
           }
         }
       }
-      if (dirty) for (const m of dynMeshes.values()) m.instanceMatrix.needsUpdate = true;
 
       // floodlight: 2 pool cahaya + kerucut ke lampu sorot terdekat
-      const near: { f: FloodSpot; d: number }[] = [];
+      let closest: FloodSpot | undefined;
+      let second: FloodSpot | undefined;
+      let closestD = 70 * 70;
+      let secondD = closestD;
       for (const f of floods) {
-        const d = (f.x - px) * (f.x - px) + (f.z - pz) * (f.z - pz);
-        if (d < 70 * 70) near.push({ f, d });
+        const d = (f.x - px) ** 2 + (f.z - pz) ** 2;
+        if (d < closestD) {
+          second = closest;
+          secondD = closestD;
+          closest = f;
+          closestD = d;
+        } else if (d < secondD) {
+          second = f;
+          secondD = d;
+        }
       }
-      near.sort((a, b) => a.d - b.d);
       const lit = ctx.emissiveFx;
       for (let i = 0; i < spotLights.length; i++) {
         const l = spotLights[i];
-        const sel = lit ? near[i] : undefined;
+        const sel = lit ? (i === 0 ? closest : second) : undefined;
         if (!sel) {
           l.intensity = 0;
           continue;
         }
-        const hx = sel.f.x + Math.sin(sel.f.yaw) * 0.34;
-        const hz = sel.f.z + Math.cos(sel.f.yaw) * 0.34;
+        const hx = sel.x + Math.sin(sel.yaw) * 0.34;
+        const hz = sel.z + Math.cos(sel.yaw) * 0.34;
         l.position.set(hx, curbH + 1.42, hz);
         // flicker halus lampu kerja (teratur, bukan sodium flicker)
         l.intensity = 95 * (0.92 + 0.08 * Math.sin(time * 7.3 + i * 2.7));
       }
       for (let i = 0; i < cones.length; i++) {
         const c = cones[i];
-        const sel = lit ? near[i] : undefined;
+        const sel = lit ? (i === 0 ? closest : second) : undefined;
         if (!sel) {
           c.mesh.visible = false;
           continue;
         }
         c.mesh.visible = true;
-        c.mesh.position.set(sel.f.x + Math.sin(sel.f.yaw) * 0.34, curbH + 1.46, sel.f.z + Math.cos(sel.f.yaw) * 0.34);
-        c.mesh.rotation.set(0, sel.f.yaw + Math.PI, 0.28); // condong ke arah sorot
+        c.mesh.position.set(sel.x + Math.sin(sel.yaw) * 0.34, curbH + 1.46, sel.z + Math.cos(sel.yaw) * 0.34);
+        c.mesh.rotation.set(0, sel.yaw + Math.PI, 0.28); // condong ke arah sorot
         c.mat.uniforms.uTime.value = time;
       }
     },
@@ -652,12 +662,20 @@ export function buildSimReady(roads: RoadData[], ctx: SimReadyContext, opts: Sim
         d.tilt = 0;
         d.tiltV = 0;
         d.phase = 'idle';
-        const mesh = dynMeshes.get(d.name);
-        if (mesh && d.mesh === mesh) {
-          composeDyn(d);
-          mesh.instanceMatrix.needsUpdate = true;
+        composeDyn(d);
+      }
+    },
+    nearestWorkSite(x, z) {
+      let best: Placement | undefined;
+      let distance = Infinity;
+      for (const cone of placements.get('traffic-cone') ?? []) {
+        const d = (cone.x - x) ** 2 + (cone.z - z) ** 2;
+        if (d < distance) {
+          distance = d;
+          best = cone;
         }
       }
+      return best;
     },
     debugDyn() {
       return dynStates.map((d) => ({

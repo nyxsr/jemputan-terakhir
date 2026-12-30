@@ -1,3 +1,6 @@
+import { applyFacadeTrims, StreetLightBake } from '../render/cityLighting';
+import { CityOcclusion } from './occlusion';
+import { addSpatialMesh, renderCell } from './spatial';
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { BuildingData, CityData } from '../types';
@@ -63,15 +66,26 @@ export interface Lamp {
 interface GeoBucket { pos: number[]; nor: number[]; col: number[] }
 interface WallBucket extends GeoBucket { uv: number[]; idx: number[] }
 interface BasicBucket { pos: number[]; col: number[]; rnd?: number[] }
+interface SidewalkStrip {
+  x: number;
+  z: number;
+  dx: number;
+  dz: number;
+  length: number;
+  halfWidth: number;
+}
+
 type RoadSeg = [number, number, number, number, number, number]; // x0,z0,x1,z1,halfWidth,roadId
 
 /** Feature switches wired to URL params (bisect pattern) from main.ts. */
 export interface CityOptions {
-  sidewalks?: boolean;    // default true — raised sidewalk slabs + curb collision
+  sidewalks?: boolean;    // default true — raised, rideable sidewalk slabs
   props?: boolean;        // default true — instanced trees / litter / kios / roof extras
   displacement?: boolean; // default true — vertex-shader road bumps + breathing boost
   emissiveFx?: boolean;   // default true — flickering windows/signs, lit kios signs
   simready?: boolean;     // default true — NVIDIA SimReady props (kerucut, kardus, motor parkir, floodlight)
+  spatial?: boolean;
+  occlusion?: boolean;
   nodyn?: boolean;        // default false — &nodyn: matikan fisika massa prop simready
   onSimKnock?: (intensity01: number) => void; // prop simready ketabrak (audio)
 }
@@ -103,6 +117,14 @@ function closestOnSeg(px: number, pz: number, ax: number, az: number, bx: number
   const len2 = abx * abx + abz * abz;
   const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((px - ax) * abx + (pz - az) * abz) / len2));
   return [ax + abx * t, az + abz * t];
+}
+
+function segmentDistanceSq(px: number, pz: number, ax: number, az: number, bx: number, bz: number): number {
+  const dx = bx - ax;
+  const dz = bz - az;
+  const lengthSq = dx * dx + dz * dz;
+  const along = lengthSq === 0 ? 0 : THREE.MathUtils.clamp(((px - ax) * dx + (pz - az) * dz) / lengthSq, 0, 1);
+  return (px - (ax + dx * along)) ** 2 + (pz - (az + dz * along)) ** 2;
 }
 
 function srgb(hex: number, shade = 1): THREE.Color {
@@ -299,11 +321,18 @@ export class City {
   readonly bounds: WorldBounds;
   readonly group = new THREE.Group();
   private readonly lamps: Lamp[] = [];
+  private readonly staticBake: StreetLightBake;
+  private bakedLighting = false;
+  private readonly occlusion = new CityOcclusion();
+  private readonly occlusionMeshes: THREE.Mesh[] = [];
   private readonly lampHash = new Map<string, number[]>();
+  private readonly lampDistances: number[] = [];
+  private readonly lampSelection: Lamp[] = [];
   private readonly colliders: Map<string, RingCollider[]> = new Map();
   private readonly nameHash = new Map<string, { name: string; x: number; z: number }[]>();
   private readonly dynLights: THREE.PointLight[] = [];
   private readonly roadHash = new Map<string, RoadSeg[]>();
+  private readonly sidewalkHash = new Map<string, SidewalkStrip[]>();
   private facadeTex: THREE.Texture | null = null;
   private asphalt: ReturnType<typeof makeAsphalt> | null = null;
   private concrete: ReturnType<typeof makeConcrete> | null = null;
@@ -319,20 +348,66 @@ export class City {
   private lightTimer = 0;
   private flickerPhase = 0;
 
-  constructor(private readonly data: CityData, private readonly opts: CityOptions = {}) {
+  constructor(private readonly data: CityData, private readonly opts: CityOptions = {}, defer = false) {
     this.bounds = worldBounds(data.meta);
+    this.staticBake = new StreetLightBake(this.bounds);
+    if (!defer) {
+      const work = this.generate();
+      while (!work.next().done) { /* synchronous entry for tools and tests */ }
+    }
+  }
+
+  static async create(data: CityData, opts: CityOptions = {}): Promise<City> {
+    const city = new City(data, opts, true);
+    let started = performance.now();
+    const work = city.generate();
+    while (!work.next().done) {
+      if (performance.now() - started < 14) continue;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      started = performance.now();
+    }
+    return city;
+  }
+
+  private *generate(): Generator<void> {
     this.buildGround();
     this.buildRoadHash();
     this.buildRoads();
+    yield;
     if (this.opts.sidewalks !== false) this.buildSidewalks();
-    this.buildBuildings();
+    yield;
+    yield* this.buildBuildings();
     this.buildLamps();
+    yield;
     if (this.opts.props !== false) this.buildProps();
+    if (this.opts.occlusion === true && this.opts.spatial !== false) {
+      this.group.traverse((object) => {
+        if (!(object instanceof THREE.Mesh) || object.castShadow) return;
+        const mesh = object;
+        if (mesh instanceof THREE.InstancedMesh) mesh.computeBoundingBox();
+        else mesh.geometry.computeBoundingBox();
+        this.occlusionMeshes.push(mesh);
+      });
+    }
     for (let i = 0; i < 4; i++) {
       const l = new THREE.PointLight(0xffb35c, 0, 44, 1.8);
       this.group.add(l);
       this.dynLights.push(l);
     }
+  }
+
+  attachOcclusion(scene: THREE.Scene): void {
+    if (!this.occlusionMeshes.length) return;
+    scene.onBeforeRender = (_renderer, _scene, camera) => this.occlusion.begin(camera, this.occlusionMeshes);
+    scene.onAfterRender = () => this.occlusion.end();
+  }
+
+  setBakedLighting(enabled: boolean): void {
+    this.staticBake.setEnabled(enabled, this.lamps);
+    this.bakedLighting = enabled;
+    this.lightTimer = 0;
+    // Reserve only two dynamic slots when the steady lamps are baked.
+    for (let i = 0; i < this.dynLights.length; i++) this.dynLights[i].visible = !enabled || i < 2;
   }
 
   private getAsphalt(): ReturnType<typeof makeAsphalt> {
@@ -376,10 +451,16 @@ export class City {
       roughness: 1.0,
       metalness: 0.02,
     }));
-    applyDetailLayer(mesh.material as THREE.MeshStandardMaterial, this.getDetailTex(), 9, 0.15);
+    applyDetailLayer(mesh.material, this.getDetailTex(), 9, 0.15);
+    this.staticBake.apply(mesh.material);
     mesh.receiveShadow = true;
     mesh.position.y = 0;
     this.group.add(mesh);
+  }
+
+  private addStaticMesh(mesh: THREE.Mesh, padding = 0): void {
+    if (this.opts.spatial !== false) addSpatialMesh(this.group, mesh, padding);
+    else this.group.add(mesh);
   }
 
   private buildRoads(): void {
@@ -514,31 +595,30 @@ export class City {
     const roadMat = road.material as THREE.MeshStandardMaterial;
     applyDetailLayer(roadMat, this.getDetailTex(), 26, 0.2);
     if (this.opts.displacement !== false) this.roadDisp = applyRoadDisplacement(roadMat);
+    this.staticBake.apply(roadMat);
     road.receiveShadow = true;
-    this.group.add(road);
+    this.addStaticMesh(road, 1);
 
     if (dashPos.length > 0) {
       const gd = new THREE.BufferGeometry();
       gd.setAttribute('position', new THREE.Float32BufferAttribute(dashPos, 3));
       gd.setAttribute('color', new THREE.Float32BufferAttribute(dashCol, 3));
       gd.setAttribute('normal', new THREE.Float32BufferAttribute(new Array(dashPos.length).fill(0).map((_, i) => (i % 3 === 1 ? 1 : 0)), 3));
-      this.group.add(new THREE.Mesh(gd, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.0 })));
+      this.addStaticMesh(new THREE.Mesh(gd, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.55, metalness: 0.0 })));
     }
     if (edgePos.length > 0) {
       const ge = new THREE.BufferGeometry();
       ge.setAttribute('position', new THREE.Float32BufferAttribute(edgePos, 3));
       ge.setAttribute('color', new THREE.Float32BufferAttribute(edgeCol, 3));
       ge.setAttribute('normal', new THREE.Float32BufferAttribute(new Array(edgePos.length).fill(0).map((_, i) => (i % 3 === 1 ? 1 : 0)), 3));
-      this.group.add(new THREE.Mesh(ge, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5, metalness: 0.0 })));
+      this.addStaticMesh(new THREE.Mesh(ge, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5, metalness: 0.0 })));
     }
   }
 
   /**
    * Raised sidewalk slabs on both sides of every road, built from short
-   * chunks so intersections get curb cuts. The curb is collidable — the bike
-   * is clamped back onto the asphalt by curbCollide(); kios (props.ts) stand
-   * on these slabs, so both the "aspal | trotoar | kios" layering and its
-   * collision come from this one system.
+   * chunks so intersections get curb cuts. Index each rendered strip so the
+   * rider can follow the same surface without hitting an invisible curb.
    */
   private buildSidewalks(): void {
     const tex = this.getSidewalkTex();
@@ -549,10 +629,10 @@ export class City {
       out: Slab,
       a: number[], b: number[], c: number[], d: number[],
       uva: number[], uvb: number[], uvc: number[], uvd: number[],
-      nx: number, ny: number, nz: number, col: [number, number, number],
+      nx: number, ny: number, nz: number, col: [number, number, number], reverse: boolean,
     ): void => {
-      const verts = [a, b, c, a, c, d];
-      const uvs = [uva, uvb, uvc, uva, uvc, uvd];
+      const verts = reverse ? [a, c, b, a, d, c] : [a, b, c, a, c, d];
+      const uvs = reverse ? [uva, uvc, uvb, uva, uvd, uvc] : [uva, uvb, uvc, uva, uvc, uvd];
       for (let i = 0; i < 6; i++) {
         out.pos.push(verts[i][0], verts[i][1], verts[i][2]);
         out.nor.push(nx, ny, nz);
@@ -581,24 +661,37 @@ export class City {
           const mx = x0 + dx * ((d0 + d1) / 2);
           const mz = z0 + dz * ((d0 + d1) / 2);
           if (this.gapToOtherRoad(mx, mz, r.i) < 1.0) continue; // curb cut at intersections
+          const ax = x0 + dx * d0, az = z0 + dz * d0;
+          const bx = x0 + dx * d1, bz = z0 + dz * d1;
+          const strip = { x: ax, z: az, dx, dz, length: cl, halfWidth: hw };
+          const padX = Math.abs(dz) * (hw + SIDEWALK_W);
+          const padZ = Math.abs(dx) * (hw + SIDEWALK_W);
+          for (let cx = Math.floor((Math.min(ax, bx) - padX) / ROAD_CELL); cx <= Math.floor((Math.max(ax, bx) + padX) / ROAD_CELL); cx++) {
+            for (let cz = Math.floor((Math.min(az, bz) - padZ) / ROAD_CELL); cz <= Math.floor((Math.max(az, bz) + padZ) / ROAD_CELL); cz++) {
+              const key = `${cx},${cz}`;
+              const strips = this.sidewalkHash.get(key);
+              if (strips) strips.push(strip);
+              else this.sidewalkHash.set(key, [strip]);
+            }
+          }
           const uA = (s + d0) / 2.2;
           const uB = (s + d1) / 2.2;
           for (const side of [1, -1]) {
-            const ix0 = x0 - dz * hw * side, iz0 = z0 + dx * hw * side;
-            const ix1 = x1 - dz * hw * side, iz1 = z1 + dx * hw * side;
-            const ox0 = x0 - dz * (hw + SIDEWALK_W) * side, oz0 = z0 + dx * (hw + SIDEWALK_W) * side;
-            const ox1 = x1 - dz * (hw + SIDEWALK_W) * side, oz1 = z1 + dx * (hw + SIDEWALK_W) * side;
+            const ix0 = ax - dz * hw * side, iz0 = az + dx * hw * side;
+            const ix1 = bx - dz * hw * side, iz1 = bz + dx * hw * side;
+            const ox0 = ax - dz * (hw + SIDEWALK_W) * side, oz0 = az + dx * (hw + SIDEWALK_W) * side;
+            const ox1 = bx - dz * (hw + SIDEWALK_W) * side, oz1 = bz + dx * (hw + SIDEWALK_W) * side;
             const vI = hw / 2.2;
             const vO = (hw + SIDEWALK_W) / 2.2;
             quad(top,
               [ix0, CURB_H, iz0], [ix1, CURB_H, iz1], [ox1, CURB_H, oz1], [ox0, CURB_H, oz0],
               [uA, vI], [uB, vI], [uB, vO], [uA, vO],
-              0, 1, 0, col);
+              0, 1, 0, col, side > 0);
             const fc = col[0] * 0.85;
             quad(face,
               [ix0, 0, iz0], [ix1, 0, iz1], [ix1, CURB_H, iz1], [ix0, CURB_H, iz0],
               [uA, 0], [uB, 0], [uB, CURB_H / 0.6], [uA, CURB_H / 0.6],
-              dz * side, 0, -dx * side, [fc, fc, fc * 1.03]);
+              dz * side, 0, -dx * side, [fc, fc, fc * 1.03], side > 0);
           }
         }
         s += len;
@@ -619,9 +712,10 @@ export class City {
       side: THREE.DoubleSide,
     });
     applyDetailLayer(mat, this.getDetailTex(), 18, 0.13);
+    this.staticBake.apply(mat);
     const mesh = new THREE.Mesh(g, mat);
     mesh.receiveShadow = true;
-    this.group.add(mesh);
+    this.addStaticMesh(mesh);
   }
 
   /** Clearance from (x,z) to the nearest road this build doesn't own. */
@@ -635,8 +729,7 @@ export class City {
         if (!list) continue;
         for (const [x0, z0, x1, z1, hw, idx] of list) {
           if (idx === excludeRoad) continue;
-          const [qx, qz] = closestOnSeg(x, z, x0, z0, x1, z1);
-          const d = Math.hypot(x - qx, z - qz) - hw;
+          const d = Math.sqrt(segmentDistanceSq(x, z, x0, z0, x1, z1)) - hw;
           if (d < best) best = d;
         }
       }
@@ -656,8 +749,7 @@ export class City {
         if (!list) continue;
         for (const [x0, z0, x1, z1, hw, idx] of list) {
           if (idx === excludeRoad) continue;
-          const [qx, qz] = closestOnSeg(x, z, x0, z0, x1, z1);
-          const d = Math.hypot(x - qx, z - qz);
+          const d = segmentDistanceSq(x, z, x0, z0, x1, z1);
           if (d < best) {
             best = d;
             bestHw = hw;
@@ -665,53 +757,36 @@ export class City {
         }
       }
     }
-    return best === Infinity ? null : { d: best, hw: bestHw };
+    return best === Infinity ? null : { d: Math.sqrt(best), hw: bestHw };
   }
 
-  /**
-   * Curb collision: while the rider stands on a sidewalk band (and not on any
-   * road — junctions stay open), push them back onto the asphalt. Runs off the
-   * same spatial hash as building collision, so there is no new physics path.
-   */
-  private curbCollide(x: number, z: number, r: number): { px: number; pz: number } | null {
-    const cx = Math.floor(x / ROAD_CELL);
-    const cz = Math.floor(z / ROAD_CELL);
-    let bestD = Infinity;
-    let bestHw = 0;
-    let bq: [number, number] = [0, 0];
-    let onRoad = false;
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dz = -1; dz <= 1; dz++) {
-        const list = this.roadHash.get(`${cx + dx},${cz + dz}`);
-        if (!list) continue;
-        for (const [x0, z0, x1, z1, hw] of list) {
-          const [qx, qz] = closestOnSeg(x, z, x0, z0, x1, z1);
-          const d = Math.hypot(x - qx, z - qz);
-          if (d <= hw + 0.02) onRoad = true;
-          if (d < bestD) {
-            bestD = d;
-            bestHw = hw;
-            bq = [qx, qz];
-          }
-        }
-      }
+  groundHeightAt(x: number, z: number): number {
+    const strips = this.sidewalkHash.get(`${Math.floor(x / ROAD_CELL)},${Math.floor(z / ROAD_CELL)}`);
+    if (!strips) return 0;
+    for (const strip of strips) {
+      const px = x - strip.x;
+      const pz = z - strip.z;
+      const along = px * strip.dx + pz * strip.dz;
+      if (along < 0 || along > strip.length) continue;
+      const across = Math.abs(pz * strip.dx - px * strip.dz);
+      if (across >= strip.halfWidth && across <= strip.halfWidth + SIDEWALK_W) return CURB_H;
     }
-    if (onRoad || bestD === Infinity || bestD <= bestHw || bestD > bestHw + SIDEWALK_W) return null;
-    const ux = (x - bq[0]) / bestD;
-    const uz = (z - bq[1]) / bestD;
-    const tx = bq[0] + ux * Math.max(bestHw - r, 0.1);
-    const tz = bq[1] + uz * Math.max(bestHw - r, 0.1);
-    return { px: tx - x, pz: tz - z };
+    return 0;
   }
 
-  private buildBuildings(): void {
-    const wall: WallBucket = { pos: [], nor: [], col: [], uv: [], idx: [] };
-    const solid: GeoBucket = { pos: [], nor: [], col: [] };
-    const lit: BasicBucket = { pos: [], col: [] };
-    const flick: BasicBucket = { pos: [], col: [], rnd: [] };
-    const roof: WallBucket = { pos: [], nor: [], col: [], uv: [], idx: [] };
-    const pool: BasicBucket = { pos: [], col: [] };
+  private *buildBuildings(): Generator<void> {
+    const makeCell = () => ({
+      wall: { pos: [], nor: [], col: [], uv: [], idx: [] } as WallBucket,
+      solid: { pos: [], nor: [], col: [] } as GeoBucket,
+      lit: { pos: [], col: [] } as BasicBucket,
+      flick: { pos: [], col: [], rnd: [] } as BasicBucket,
+      roof: { pos: [], nor: [], col: [], uv: [], idx: [] } as WallBucket,
+      pool: { pos: [], col: [] } as BasicBucket,
+    });
+    const cells = new Map<string, ReturnType<typeof makeCell>>();
+    let processed = 0;
     for (const b of this.data.buildings) {
+      if (++processed % 128 === 0) yield;
       const p = b.p;
       if (p.length < 3 || b.h < 2.5) continue;
       let area2 = 0;
@@ -730,6 +805,11 @@ export class City {
       }
       // shoelace-positive ring so the outward normal of edge A→B is (dz, -dx)
       const ring = area2 < 0 ? [...p].reverse() : p;
+      if (this.opts.occlusion === true && this.opts.spatial !== false) this.occlusion.addWalls(ring, b.h);
+      const key = this.opts.spatial === false ? '' : renderCell((minX + maxX) / 2, (minZ + maxZ) / 2);
+      let cell = cells.get(key);
+      if (!cell) cells.set(key, cell = makeCell());
+      const { wall, solid, lit, flick, roof, pool } = cell;
       const seed = this.buildingSeed(b);
       const tint = facadeTint(seed);
       const uOff = hash01(seed * 17 + 2) * TILE_W;
@@ -740,82 +820,46 @@ export class City {
       this.addCollider(b);
     }
 
-    // facades: window-grid texture multiplied by per-building vertex tint
-    const wallGeo = new THREE.BufferGeometry();
-    wallGeo.setAttribute('position', new THREE.Float32BufferAttribute(wall.pos, 3));
-    wallGeo.setAttribute('normal', new THREE.Float32BufferAttribute(wall.nor, 3));
-    wallGeo.setAttribute('color', new THREE.Float32BufferAttribute(wall.col, 3));
-    wallGeo.setAttribute('uv', new THREE.Float32BufferAttribute(wall.uv, 2));
-    wallGeo.setIndex(wall.idx);
-    const wallMesh = new THREE.Mesh(wallGeo, new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      map: this.getFacadeTex(),
-      normalMap: makeFacadeNormal(),
-      roughness: 0.92,
-      metalness: 0.0,
-      normalScale: new THREE.Vector2(0.9, 0.9),
-    }));
-    wallMesh.castShadow = true;
-    wallMesh.receiveShadow = true;
-    this.group.add(wallMesh);
-
-    if (solid.pos.length) {
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(solid.pos, 3));
-      g.setAttribute('normal', new THREE.Float32BufferAttribute(solid.nor, 3));
-      g.setAttribute('color', new THREE.Float32BufferAttribute(solid.col, 3));
-      const solidMesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.9,
-        metalness: 0.04,
-      }));
-      solidMesh.castShadow = true;
-      solidMesh.receiveShadow = true;
-      this.group.add(solidMesh);
-    }
-    if (roof.pos.length) {
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(roof.pos, 3));
-      g.setAttribute('normal', new THREE.Float32BufferAttribute(roof.nor, 3));
-      g.setAttribute('color', new THREE.Float32BufferAttribute(roof.col, 3));
-      g.setAttribute('uv', new THREE.Float32BufferAttribute(roof.uv, 2));
-      const tiles = this.getRoofTiles();
-      const roofMesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        map: tiles.map,
-        normalMap: tiles.normalMap,
-        roughnessMap: tiles.roughnessMap,
-        roughness: 0.95,
-        metalness: 0.0,
+    if (!cells.size) return;
+    const tiles = this.getRoofTiles();
+    const materials = {
+      wall: new THREE.MeshStandardMaterial({
+        vertexColors: true, map: this.getFacadeTex(), normalMap: makeFacadeNormal(),
+        roughness: 0.92, normalScale: new THREE.Vector2(0.9, 0.9),
+      }),
+      solid: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.04 }),
+      roof: new THREE.MeshStandardMaterial({
+        vertexColors: true, map: tiles.map, normalMap: tiles.normalMap,
+        roughnessMap: tiles.roughnessMap, roughness: 0.95,
         normalScale: new THREE.Vector2(1.1, 1.1),
-      }));
-      roofMesh.castShadow = true;
-      roofMesh.receiveShadow = true;
-      this.group.add(roofMesh);
-    }
-    if (lit.pos.length) {
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(lit.pos, 3));
-      g.setAttribute('color', new THREE.Float32BufferAttribute(lit.col, 3));
-      this.group.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true }))); // unlit → glows in the dark
-    }
-    if (flick.pos.length) {
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(flick.pos, 3));
-      g.setAttribute('color', new THREE.Float32BufferAttribute(flick.col, 3));
-      g.setAttribute('aRand', new THREE.Float32BufferAttribute(flick.rnd ?? [], 1));
-      const fm = new THREE.Mesh(g, this.makeFlickerMaterial());
-      fm.renderOrder = 1;
-      this.group.add(fm);
-    }
-    if (pool.pos.length) {
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.Float32BufferAttribute(pool.pos, 3));
-      g.setAttribute('color', new THREE.Float32BufferAttribute(pool.col, 3));
-      this.group.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+      }),
+      lit: new THREE.MeshBasicMaterial({ vertexColors: true }),
+      flick: this.makeFlickerMaterial(),
+      pool: new THREE.MeshBasicMaterial({
         vertexColors: true, transparent: true, opacity: 0.15,
         blending: THREE.AdditiveBlending, depthWrite: false,
-      })));
+      }),
+    };
+    applyFacadeTrims(materials.solid);
+    this.staticBake.apply(materials.wall);
+    this.staticBake.apply(materials.solid);
+    for (const cell of cells.values()) {
+      if (++processed % 8 === 0) yield;
+      for (const kind of ['wall', 'solid', 'roof', 'lit', 'flick', 'pool'] as const) {
+        const bucket = cell[kind];
+        if (!bucket.pos.length) continue;
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(bucket.pos, 3));
+        geo.setAttribute('color', new THREE.Float32BufferAttribute(bucket.col, 3));
+        if ('nor' in bucket) geo.setAttribute('normal', new THREE.Float32BufferAttribute(bucket.nor, 3));
+        if ('uv' in bucket) geo.setAttribute('uv', new THREE.Float32BufferAttribute(bucket.uv, 2));
+        if (kind === 'wall') geo.setIndex(cell.wall.idx);
+        if (kind === 'flick') geo.setAttribute('aRand', new THREE.Float32BufferAttribute(cell.flick.rnd!, 1));
+        const mesh = new THREE.Mesh(geo, materials[kind]);
+        mesh.castShadow = mesh.receiveShadow = kind === 'wall' || kind === 'solid' || kind === 'roof';
+        if (kind === 'flick') mesh.renderOrder = 1;
+        this.group.add(mesh);
+      }
     }
   }
 
@@ -916,33 +960,19 @@ export class City {
   /** Roof cap (earcut, correct for concave footprints) + parapet band on every edge. */
   private pushRoof(ring: number[][], h: number, tint: [number, number, number], solid: GeoBucket,
     roof: GeoBucket & { uv: number[] }): void {
-    const shape = new THREE.Shape(ring.map(([x, z]) => new THREE.Vector2(x, -z)));
-    let cap: THREE.BufferGeometry | null = null;
-    try {
-      cap = new THREE.ShapeGeometry(shape);
-    } catch {
-      cap = null; // malformed ring — walls and parapet still render
-    }
-    if (cap) {
-      cap.rotateX(-Math.PI / 2);
-      cap.translate(0, h + 0.02, 0);
-      // roof caps get the genteng (clay tile) material: own bucket with UVs
-      const pos = cap.getAttribute('position');
-      const uv = cap.getAttribute('uv');
-      const idx = cap.getIndex();
-      const rc = new THREE.Color(tint[0], tint[1], tint[2]).multiplyScalar(0.62);
-      const cnt = idx ? idx.count : pos.count;
-      for (let i = 0; i < cnt; i++) {
-        const vi = idx ? idx.getX(i) : i;
-        roof.pos.push(pos.getX(vi), pos.getY(vi), pos.getZ(vi));
+    // Reuse Three's roof triangulation and write directly into the shared cell
+    // buffers instead of constructing and transforming a temporary mesh.
+    const points = ring.map(([x, z]) => new THREE.Vector2(x, -z));
+    if (!THREE.ShapeUtils.isClockWise(points)) points.reverse();
+    const rc = this.tmpColor.setRGB(tint[0], tint[1], tint[2]).multiplyScalar(0.62);
+    for (const face of THREE.ShapeUtils.triangulateShape(points, [])) {
+      for (const index of face) {
+        const point = points[index];
+        roof.pos.push(point.x, h + 0.02, -point.y);
         roof.nor.push(0, 1, 0);
         roof.col.push(rc.r, rc.g, rc.b);
-        roof.uv.push(
-          (uv ? uv.getX(vi) : pos.getX(vi)) * 0.55,
-          (uv ? uv.getY(vi) : -pos.getZ(vi)) * 0.55,
-        );
+        roof.uv.push(point.x * 0.55, point.y * 0.55);
       }
-      cap.dispose();
     }
     const off = 0.14;
     const ph = h >= 15 ? PARAPET_H + 0.15 : PARAPET_H;
@@ -1206,6 +1236,7 @@ export class City {
       roofSpots: this.roofSpots,
       lamps: this.lamps,
       emissiveFx: this.opts.emissiveFx !== false,
+      spatial: this.opts.spatial,
     };
     this.props = buildProps(this.data.roads, ctx);
     this.group.add(this.props.group);
@@ -1218,6 +1249,7 @@ export class City {
         addRectCollider: (ring, minX, maxX, minZ, maxZ) => this.addRingCollider(ring, minX, maxX, minZ, maxZ),
         lamps: this.lamps,
         emissiveFx: this.opts.emissiveFx !== false,
+        spatial: this.opts.spatial,
       }, {
         dyn: this.opts.nodyn !== true,
         onKnock: this.opts.onSimKnock,
@@ -1291,7 +1323,7 @@ export class City {
       if (merged) {
         const poles = new THREE.Mesh(merged, new THREE.MeshStandardMaterial({ color: 0x3a3d42, roughness: 0.55, metalness: 0.6 }));
         poles.castShadow = true;
-        this.group.add(poles);
+        this.addStaticMesh(poles);
       }
     }
     if (headGeos.length) {
@@ -1302,14 +1334,14 @@ export class City {
         // sodium-vapor amber, HDR so bloom catches it
         const heads = new THREE.Mesh(merged, new THREE.MeshBasicMaterial({ color: new THREE.Color(3.0, 1.9, 0.72) }));
         heads.renderOrder = 1;
-        this.group.add(heads);
+        this.addStaticMesh(heads);
       }
     }
     if (poolGeos.length) {
       const merged = mergeGeometries(poolGeos, false);
       poolGeos.forEach((g) => g.dispose());
       if (merged) {
-        this.group.add(new THREE.Mesh(
+        this.addStaticMesh(new THREE.Mesh(
           merged,
           new THREE.MeshBasicMaterial({
             color: 0xd99a4a, transparent: true, opacity: 0.30,
@@ -1320,7 +1352,7 @@ export class City {
     }
   }
 
-  /** Collision against buildings + curbs; returns the push vector to apply. */
+  /** Collision against buildings; returns the push vector to apply. */
   collide(x: number, z: number, r: number): { px: number; pz: number } | null {
     const cx = Math.floor(x / COLLIDE_CELL);
     const cz = Math.floor(z / COLLIDE_CELL);
@@ -1358,7 +1390,7 @@ export class City {
         }
       }
     }
-    return this.curbCollide(x, z, r);
+    return null;
   }
 
   roadNameAt(x: number, z: number, maxDist = 22): string {
@@ -1392,21 +1424,7 @@ export class City {
     if (this.lightTimer > 0) return;
     this.lightTimer = 0.4;
 
-    const cx = Math.floor(px / 40);
-    const cz = Math.floor(pz / 40);
-    const near: { l: Lamp; d: number }[] = [];
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dz = -1; dz <= 1; dz++) {
-        const list = this.lampHash.get(`${cx + dx},${cz + dz}`);
-        if (!list) continue;
-        for (const idx of list) {
-          const l = this.lamps[idx];
-          if (!l.on) continue;
-          near.push({ l, d: (l.x - px) * (l.x - px) + (l.z - pz) * (l.z - pz) });
-        }
-      }
-    }
-    near.sort((a, b) => a.d - b.d);
+    const near = this.selectLamps(px, pz, this.bakedLighting ? 2 : this.dynLights.length, true);
     for (let i = 0; i < this.dynLights.length; i++) {
       const light = this.dynLights[i];
       const sel = near[i];
@@ -1414,10 +1432,10 @@ export class City {
         light.intensity = 0;
         continue;
       }
-      light.position.set(sel.l.x, 5.2, sel.l.z);
+      light.position.set(sel.x, 5.2, sel.z);
       let intensity = 135;
-      if (sel.l.flicker) {
-        const f = Math.sin(this.flickerPhase * (0.7 + (sel.l.x % 1))) * Math.sin(this.flickerPhase * 2.3);
+      if (sel.flicker) {
+        const f = Math.sin(this.flickerPhase * (0.7 + (sel.x % 1))) * Math.sin(this.flickerPhase * 2.3);
         intensity = f > -0.2 ? 135 : 2;
       }
       light.intensity = intensity;
@@ -1429,27 +1447,47 @@ export class City {
     this.roadDisp?.setBoost(boost, time);
   }
 
+  nearestWorkSite(x: number, z: number): { x: number; z: number } | undefined {
+    return this.simReady?.nearestWorkSite(x, z);
+  }
+
   /** kembalikan prop simready dinamis (kerucut/kardus/karung) ke posisi awal */
   resetSimReady(): void {
     this.simReady?.reset();
   }
 
-  /** Lamps near (x,z), nearest first — used by the volumetric glow pool. */
+  /** Pooled view for the volumetric glow pass, consumed before the next update. */
   nearbyLamps(x: number, z: number, max = 12): Lamp[] {
+    return this.selectLamps(x, z, max, false);
+  }
+
+  private selectLamps(x: number, z: number, max: number, dynamicOnly: boolean): Lamp[] {
     const cx = Math.floor(x / 40);
     const cz = Math.floor(z / 40);
-    const near: { l: Lamp; d: number }[] = [];
+    const near = this.lampSelection;
+    const distances = this.lampDistances;
+    near.length = distances.length = 0;
+    if (max <= 0) return near;
     for (let dx = -1; dx <= 1; dx++) {
       for (let dz = -1; dz <= 1; dz++) {
         const list = this.lampHash.get(`${cx + dx},${cz + dz}`);
         if (!list) continue;
         for (const idx of list) {
-          const l = this.lamps[idx];
-          near.push({ l, d: (l.x - x) * (l.x - x) + (l.z - z) * (l.z - z) });
+          const lamp = this.lamps[idx];
+          if (dynamicOnly && (!lamp.on || (this.bakedLighting && !lamp.flicker))) continue;
+          const distance = (lamp.x - x) ** 2 + (lamp.z - z) ** 2;
+          if (near.length >= max && distance >= distances[max - 1]) continue;
+          let slot = Math.min(near.length, max - 1);
+          while (slot > 0 && distance < distances[slot - 1]) {
+            distances[slot] = distances[slot - 1];
+            near[slot] = near[slot - 1];
+            slot--;
+          }
+          distances[slot] = distance;
+          near[slot] = lamp;
         }
       }
     }
-    near.sort((a, b) => a.d - b.d);
-    return near.slice(0, max).map((n) => n.l);
+    return near;
   }
 }
