@@ -98,6 +98,7 @@ html, body {
   white-space: nowrap;
 }
 #prompt.show { opacity: 1; }
+#prompt strong { color: var(--danger); }
 #prompt kbd {
   font-family: var(--mono);
   background: #1a2029;
@@ -229,6 +230,138 @@ html, body {
 #miniMap { width: 100%; border-radius: 12px; border: 1px solid var(--line); background: #0a0d12; }
 .map-meta { display: flex; justify-content: space-between; margin-top: 8px; font-size: 12px; color: var(--muted); }
 .map-meta b { color: var(--text); font-family: var(--mono); }
+
+/* ---------- Startup ---------- */
+.boot-screen {
+  --boot-inset: clamp(24px, 6.2vw, 112px);
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  align-content: space-between;
+  gap: 28px;
+  overflow: auto;
+  padding: clamp(36px, 12vh, 140px) var(--boot-inset) clamp(24px, 5vh, 64px);
+  color: #f0eee5;
+  background:
+    linear-gradient(0deg, #080a08 0%, rgba(8, 10, 8, .94) 7%, transparent 43%),
+    linear-gradient(105deg, rgba(6, 8, 7, .73), rgba(6, 8, 7, .12) 59%, transparent 80%),
+    url('/assets/loading-bandung.webp') 60% center / cover no-repeat,
+    #141814;
+}
+
+[data-skip-boot-screen] .boot-screen:not(.boot-screen-failed) { display: none; }
+
+.boot-location {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: fit-content;
+  margin: 0 0 clamp(13px, 2vh, 24px);
+  padding-bottom: 10px;
+  border-bottom: 1px solid #c7aa7766;
+  color: #f1cb8b;
+  font: 600 clamp(11px, 1.12vw, 14px) / 1 var(--mono);
+  letter-spacing: .18em;
+  text-transform: uppercase;
+}
+
+.boot-location span { color: #ae9977; }
+
+.boot-heading h1 {
+  margin: 0;
+  color: #f3f0e5;
+  font-size: clamp(38px, 7vw, 112px);
+  font-weight: 900;
+  line-height: .91;
+  letter-spacing: -.04em;
+  text-transform: uppercase;
+  text-shadow: 0 3px 26px #070907bd;
+}
+
+.boot-footer { width: 100%; }
+
+.boot-readout {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 10px;
+  font: 600 clamp(12px, 1.25vw, 16px) / 1.4 var(--mono);
+}
+
+.boot-readout p { margin: 0; }
+#boot-percent { color: #8be7a8; font-variant-numeric: tabular-nums; }
+
+#boot-progress {
+  display: block;
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  border: 0;
+  border-radius: 2px;
+  overflow: hidden;
+  background: #e6eee836;
+  color: var(--accent);
+  accent-color: var(--accent);
+}
+
+#boot-progress::-webkit-progress-bar { background: transparent; }
+#boot-progress::-webkit-progress-value {
+  background: linear-gradient(90deg, var(--accent-dim), #94f3ae);
+  transition: width .18s ease-out;
+}
+#boot-progress::-moz-progress-bar { background: linear-gradient(90deg, var(--accent-dim), #94f3ae); }
+
+.boot-hint {
+  margin: 16px 0 0;
+  color: #c7cbc1;
+  font-size: clamp(12px, 1.15vw, 15px);
+  line-height: 1.65;
+}
+
+.boot-hint span {
+  margin-right: 10px;
+  color: #f1cb8b;
+  font: 600 10px / 1.4 var(--mono);
+  letter-spacing: .14em;
+  text-transform: uppercase;
+}
+
+.boot-hint kbd {
+  padding: 1px 5px;
+  border: 1px solid #f1eee53b;
+  border-radius: 3px;
+  color: #f0eee5;
+  font-size: .9em;
+}
+
+.boot-screen-complete {
+  pointer-events: none;
+  animation: boot-reveal .36s ease-out both;
+}
+
+@keyframes boot-reveal {
+  to { opacity: 0; }
+}
+
+.boot-screen-failed #boot-progress,
+.boot-screen-failed #boot-percent,
+.boot-screen-failed .boot-hint { display: none; }
+
+@media (max-width: 600px) {
+  .boot-screen {
+    padding-top: clamp(28px, 9vh, 80px);
+    background-position: center, center, 62% center, center;
+  }
+  .boot-heading h1 { font-size: clamp(36px, 10.6vw, 62px); }
+  .boot-hint span { display: block; margin-bottom: 4px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #boot-progress::-webkit-progress-value { transition: none; }
+  .boot-screen-complete { animation-duration: 1ms; }
+}
 
 /* ---------- Screens ---------- */
 #screens .screen {

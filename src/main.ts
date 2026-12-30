@@ -8,6 +8,7 @@ import { Ambient } from './game/ambient';
 import { NightController, type NightResult } from './game/night';
 import { Input } from './input';
 import { Bike } from './player/bike';
+import { BootScreen } from './ui/bootScreen';
 import { Hud } from './ui/hud';
 import { PhoneUI } from './ui/phone';
 import { Screens, type NightStats } from './ui/screens';
@@ -37,7 +38,7 @@ function saveBest(score: number): void {
   if (score > cur) localStorage.setItem(BEST_KEY, String(score));
 }
 
-async function boot(): Promise<void> {
+async function boot(loading: BootScreen): Promise<void> {
   const params = new URLSearchParams(location.search);
   const benchmark = params.has('benchmark');
   const debugSeed = params.get('seed');
@@ -51,13 +52,12 @@ async function boot(): Promise<void> {
   const hud = new Hud();
   const phone = new PhoneUI(document.getElementById('phone')!);
   const screens = new Screens();
-  screens.showLoading('Memuat peta Bandung dari snapshot OSM…');
-
   const data = await loadCityData();
   if (!data.roads.length) {
-    screens.showLoading('Data kota kosong. Jalankan <b>pnpm fetch-osm</b> untuk mengunduh snapshot OSM, lalu muat ulang.');
+    loading.fail('Data peta Bandung kosong.');
     return;
   }
+  loading.update(20, 'Menyiapkan grafis…');
   const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
   renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.setPixelRatio(pixelRatio());
@@ -100,6 +100,7 @@ async function boot(): Promise<void> {
   scene.add(moonlight);
   scene.add(moonlight.target);
 
+  loading.update(40, 'Membangun jalanan Bandung…');
   const city = await City.create(data, {
     sidewalks: !params.has('nosidewalk'),
     spatial: !params.has('nospatial'),
@@ -113,6 +114,7 @@ async function boot(): Promise<void> {
   });
   scene.add(city.group);
   city.attachOcclusion(scene);
+  loading.update(75, 'Menyiapkan motor dan rute…');
   const graph = buildGraph(data.roads);
 
   const spawnSnap = snapNode(graph, 0, 0, 150) ?? 0;
@@ -163,11 +165,13 @@ async function boot(): Promise<void> {
   phone.attachPhoneScreen(bike.phoneScreen.canvas, bike.phoneScreen.tex);
 
   const ambient = new Ambient(scene, audio, seed === undefined ? Math.random : mulberry32(seed));
-  let night = new NightController({
+  const night = new NightController({
     scene, city, graph, bike, hud, phone, audio, ambient, spawn,
     scarePortrait: createScarePortrait(renderer),
     forceArch: (params.get('anom') as ArchId | null) || null,
+    begalMode: params.has('begal') ? 'force' : benchmark || params.has('autotest') ? 'off' : 'random',
   });
+  loading.update(95, 'Menyiapkan menu utama…');
 
   let currentNight = 1;
 
@@ -245,7 +249,7 @@ async function boot(): Promise<void> {
     screens.showTitle(nights, bestScore(), (n) => startNight(n, true), graphicsChoice());
   }
 
-  function startNight(n: number, withInterlude: boolean): void {
+  function startNight(n: number, withInterlude: boolean, retryAfterBegal = false): void {
     currentNight = Math.max(1, Math.min(NIGHT_COUNT, n));
     audio.unlock();
     phone.open();
@@ -258,7 +262,7 @@ async function boot(): Promise<void> {
         night.begin(currentNight, seed); // mulai hitungan mundur setelah interlude ditutup
       });
     } else {
-      night.begin(currentNight, seed);
+      night.begin(currentNight, seed, retryAfterBegal);
       screens.hideAll();
     }
   }
@@ -266,6 +270,10 @@ async function boot(): Promise<void> {
   function onNightEnd(res: NightResult): void {
     state = 'ended';
     saveBest(res.score);
+    if (res.caughtByBegal) {
+      startNight(res.night, false, true);
+      return;
+    }
     if (res.ending) {
       phone.close();
       screens.showEnding({
@@ -360,8 +368,8 @@ async function boot(): Promise<void> {
     const frameStart = benchmark ? performance.now() : 0;
     renderer.info.reset();
     const dt = benchmark ? 1 / 30 : clamp ? Math.min(0.05, rawDt) : rawDt;
-    if (input.consumeTab() && state === 'playing') phone.toggle();
-    if (input.consumeEsc()) {
+    if (input.consumeTab() && state === 'playing' && !night.fatalScareActive) phone.toggle();
+    if (input.consumeEsc() && !night.fatalScareActive) {
       if (state === 'playing') {
         state = 'paused';
         screens.showPause({
@@ -371,6 +379,7 @@ async function boot(): Promise<void> {
             screens.hidePause();
             state = 'title';
             phone.close();
+            night.dispose();
             showTitle();
           },
         }, graphicsChoice());
@@ -380,7 +389,7 @@ async function boot(): Promise<void> {
       }
     }
 
-    if (state === 'playing') {
+    if (state === 'playing' && !night.fatalScareActive) {
       if (AUTOTEST || benchmark) {
         const o = night.debugOrder;
         if (night.debugPhase === 'popup') {
@@ -405,13 +414,14 @@ async function boot(): Promise<void> {
       if (hit) audio.thud();
       night.noteFrame(dt);
       night.update(dt, lookBack, fHold);
-      if (night.finished && night.result) onNightEnd(night.result);
       audio.engineSet(bike.speed, input.isDown('KeyW') ? 1 : 0);
       bike.setPhoneLit(phone.isOpen);
     } else {
       audio.engineSet(0, 0);
       bike.setPhoneLit(false);
     }
+    if (state === 'playing' && night.finished && night.result) onNightEnd(night.result);
+    audio.begalEngine(state === 'playing' ? night.begalGap : null, night.begalEngineSpeed);
 
     city.update(
       dt, bike.pos.x, bike.pos.z,
@@ -497,6 +507,11 @@ async function boot(): Promise<void> {
       frameStep(clock.getDelta());
     });
   }
+  loading.finish();
 }
 
-void boot();
+const loading = new BootScreen();
+void boot(loading).catch((error: unknown) => {
+  console.error('Gagal menyiapkan game.', error);
+  loading.fail('Game gagal disiapkan. Coba muat ulang.');
+});

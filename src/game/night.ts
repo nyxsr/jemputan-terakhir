@@ -4,6 +4,7 @@ import { ECO, NIGHT, NIGHTS, PLAYER, type NightCfg } from '../constants';
 import { tellReveal } from './chatScripts';
 import { PRESET_REPLIES, type ChatStep } from './chatScripts';
 import type { Ambient } from './ambient';
+import { BegalChase, BEGAL_ESCAPE_DISTANCE } from './begal';
 import { Wallet } from './economy';
 import { generateNight, quotaMet, type OrderPlan } from './orders';
 import { PassengerRig, passengerLook } from './passenger';
@@ -11,7 +12,7 @@ import { randInt, mulberry32, type Rng } from '../rng';
 import type { Bike } from '../player/bike';
 import type { Hud } from '../ui/hud';
 import type { PhoneUI } from '../ui/phone';
-import { playJumpscare } from '../ui/jumpscare';
+import { playJumpscare, type ScareSubject } from '../ui/jumpscare';
 import type { City } from '../world/city';
 import type { RoadGraph } from '../world/graph';
 import type { ArchId, OrderKind } from '../types';
@@ -22,6 +23,7 @@ type Phase = 'popup' | 'toPickup' | 'boarding' | 'delivery' | 'dismounting' | 'r
 export interface NightResult {
   ok: boolean;
   dead: boolean;
+  caughtByBegal: boolean;
   ending: boolean;
   night: number;
   money: number;
@@ -42,7 +44,8 @@ export interface NightDeps {
   audio: AudioSynth;
   ambient: Ambient;
   spawn: Vec2;
-  scarePortrait: (rig: PassengerRig, twin?: PassengerRig) => HTMLCanvasElement;
+  scarePortrait: (rig: ScareSubject, twin?: ScareSubject) => HTMLCanvasElement;
+  begalMode: 'random' | 'force' | 'off';
   /** dev: force a specific anomaly archetype into the night deck */
   forceArch?: ArchId | null;
 }
@@ -119,6 +122,20 @@ export class NightController {
   private eventTimer = 0;
   private fogTimer = 0;
   private fogBoostV = 0;
+  private readonly begal: BegalChase;
+  private caughtByBegal = false;
+
+  get fatalScareActive(): boolean {
+    return this.phase === 'scared' && this.caughtByBegal;
+  }
+
+  get begalGap(): number | null {
+    return this.begal.gap;
+  }
+
+  get begalEngineSpeed(): number {
+    return this.begal.engineSpeed;
+  }
 
   /** extra fog density (m³) applied by main while mid-ride events run */
   get fogBoost(): number {
@@ -141,6 +158,7 @@ export class NightController {
   private readonly beaconColumn: THREE.Mesh;
 
   constructor(private readonly d: NightDeps) {
+    this.begal = new BegalChase(d.scene, d.city);
     this.beacon = new THREE.Group();
     const colGeo = new THREE.CylinderGeometry(1.3, 1.3, 46, 12, 1, true);
     this.beaconColumn = new THREE.Mesh(colGeo, new THREE.MeshBasicMaterial({
@@ -163,10 +181,15 @@ export class NightController {
   }
 
   // ---------- lifecycle ----------
-  begin(night: number, seed?: number): void {
+  begin(night: number, seed?: number, retryAfterBegal = false): void {
     this.cfgN = Math.max(1, Math.min(5, Math.round(night)));
     this.cfg = NIGHTS[this.cfgN];
-    this.rng = mulberry32(seed ?? (Date.now() ^ Math.floor(Math.random() * 1e9)) & 0x7fffffff);
+    const runSeed = seed ?? (Date.now() ^ Math.floor(Math.random() * 1e9)) & 0x7fffffff;
+    this.rng = mulberry32(runSeed);
+    this.begal.reset(this.d.begalMode === 'off' ? undefined : mulberry32(runSeed ^ 0x64ac75d3), this.d.begalMode === 'force');
+    this.caughtByBegal = false;
+    this.notice = null;
+    if (retryAfterBegal) this.showNotice('Kamu tertangkap begal. Malam diulang.');
     Object.assign(this.wallet, { money: 0, score: 0, rating: NIGHT.ratingStart, lives: NIGHT.lives });
     this.plans = generateNight(this.rng, this.d.graph, this.d.spawn, this.cfg, this.d.forceArch);
     this.idx = -1;
@@ -216,12 +239,15 @@ export class NightController {
 
   private finishNight(ending = false): void {
     this.phase = 'done';
+    this.begal.clear();
+    this.d.hud.prompt(null);
     const ok = ending || (quotaMet(this.wallet.money, this.cfg.quota) && this.wallet.lives > 0);
     this.result = {
       ok,
       ending,
       night: this.cfgN,
       dead: !ending && this.wallet.lives <= 0,
+      caughtByBegal: this.caughtByBegal,
       money: Math.round(this.wallet.money),
       score: this.wallet.score,
       rating: this.wallet.rating,
@@ -332,6 +358,27 @@ export class NightController {
     } else {
       this.toResolved(4);
     }
+  }
+
+  private async begalScare(): Promise<void> {
+    const attacker = this.begal.activeModel;
+    if (!attacker) return;
+    this.phase = 'scared';
+    this.caughtByBegal = true;
+    this.wallet.lives = 0;
+    this.d.bike.speed = 0;
+    this.d.phone.close();
+    this.d.phone.clearOrders();
+    this.d.phone.clearChat();
+    this.d.phone.setEtaLabel('');
+    this.d.hud.prompt(null);
+    this.hideBeacon();
+    this.cleanupPassenger();
+    this.d.ambient.reset();
+    const portrait = this.d.scarePortrait(attacker);
+    this.begal.clear();
+    await playJumpscare(this.d.audio, portrait);
+    this.finishNight();
   }
 
   // ---------- passenger helpers ----------
@@ -459,6 +506,10 @@ export class NightController {
   }
 
   private promptFor(): string | null {
+    const gap = this.begal.gap;
+    if (gap !== null) {
+      return `<strong>DIKEJAR BEGAL</strong> · Jarak ${Math.floor(gap)} / ${BEGAL_ESCAPE_DISTANCE} m · <kbd>W</kbd> Gas!`;
+    }
     if (this.notice) return this.notice.text;
     const plan = this.current();
     if (!plan) return null;
@@ -473,7 +524,7 @@ export class NightController {
 
   // ---------- main update ----------
   update(dt: number, lookBackHeld: boolean, fHold: number): void {
-    if (this.finished) return;
+    if (this.finished || this.fatalScareActive) return;
     this.clockMin += dt * CLOCK_RATE;
     // kabut mid-ride: naik saat event, turun perlahan setelahnya
     const fogTarget = this.fogTimer > 0 ? 1 : 0;
@@ -487,6 +538,17 @@ export class NightController {
       if (this.notice.t <= 0) this.notice = null;
     }
     if (this.hintTimer > 0) this.hintTimer -= dt;
+
+    const chase = this.begal.update(dt, bike,
+      (this.phase === 'toPickup' || this.phase === 'delivery') && !plan?.def.final);
+    if (chase === 'started') {
+      this.d.audio.begalRev();
+    } else if (chase === 'escaped') {
+      this.showNotice('Kamu lolos dari begal.');
+    } else if (chase === 'caught') {
+      void this.begalScare();
+      return;
+    }
 
     switch (this.phase) {
       case 'popup': {
@@ -503,7 +565,7 @@ export class NightController {
         this.tickDeadline(dt);
         if (plan) {
           const dist = Math.hypot(plan.def.pickup.x - bike.pos.x, plan.def.pickup.z - bike.pos.z);
-          if (dist < PLAYER.pickupRadius && Math.abs(bike.speed) < PLAYER.stopSpeed) {
+          if (this.begal.gap === null && dist < PLAYER.pickupRadius && Math.abs(bike.speed) < PLAYER.stopSpeed) {
             this.startBoarding();
           }
         }
@@ -586,9 +648,7 @@ export class NightController {
           if (anom && this.escalate > 0) {
             this.escalate = Math.min(1, this.escalate + dt * 0.02); // slow boil
           }
-          const camWorld = this.d.scene.position.clone().set(bike.pos.x, bike.pos.y + PLAYER.camHeight, bike.pos.z);
-          this.rig.update(dt, this.escalate, camWorld, anom);
-          this.rig2?.update(dt, this.escalate * 0.8, camWorld, anom);
+          const moving = Math.abs(bike.speed) >= PLAYER.stopSpeed;
 
           // mid-ride events: bisikan, kabut menebal, eskalasi (anomali saja)
           if (anom) {
@@ -596,12 +656,16 @@ export class NightController {
             if (this.eventTimer <= 0) {
               this.eventTimer = 8 + this.rng() * 9;
               this.rideEvent();
+              if (plan.def.tell === 'chat') this.rig.queueRideTell();
             }
           }
+          const camWorld = this.d.scene.position.clone().set(bike.pos.x, bike.pos.y + PLAYER.camHeight, bike.pos.z);
+          this.rig.update(dt, this.escalate, camWorld, anom, moving);
+          this.rig2?.update(dt, this.escalate * 0.8, camWorld, anom);
 
           // arrival
           const dist = Math.hypot(plan.def.dest.x - bike.pos.x, plan.def.dest.z - bike.pos.z);
-          if (dist < PLAYER.pickupRadius && Math.abs(bike.speed) < PLAYER.stopSpeed) {
+          if (this.begal.gap === null && dist < PLAYER.pickupRadius && !moving) {
             this.deadlineActive = false;
             this.deliver();
           }
@@ -645,7 +709,7 @@ export class NightController {
       }
       case 'resolved': {
         this.phaseT -= dt;
-        if (this.phaseT <= 0) this.nextOrder();
+        if (this.phaseT <= 0 && this.begal.gap === null) this.nextOrder();
         break;
       }
       default:
@@ -700,6 +764,8 @@ export class NightController {
   }
 
   dispose(): void {
+    this.begal.clear();
+    this.d.hud.prompt(null);
     this.cleanupPassenger();
     this.hideBeacon();
   }

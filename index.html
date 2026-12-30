@@ -5,6 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Jemputan Terakhir</title>
     <link rel="stylesheet" href="/src/style.css" />
+    <script>
+      const params = new URLSearchParams(location.search);
+      if (['benchmark', 'skipmenu', 'autotest'].some((flag) => params.has(flag))) {
+        document.documentElement.setAttribute('data-skip-boot-screen', '');
+      }
+    </script>
   </head>
   <body>
     <div id="app"></div>
@@ -12,6 +18,21 @@
     <div id="prompt"></div>
     <div id="phone" class="hidden"></div>
     <div id="screens"></div>
+    <section id="boot-screen" class="boot-screen" aria-labelledby="boot-title">
+      <header class="boot-heading">
+        <p class="boot-location">Bandung <span aria-hidden="true">/</span> <time datetime="01:12">01:12</time></p>
+        <h1 id="boot-title">Jemputan<br />Terakhir</h1>
+      </header>
+      <div class="boot-footer">
+        <div class="boot-readout">
+          <p id="boot-status" role="status">Memuat peta Bandung…</p>
+          <span id="boot-percent" aria-hidden="true">0%</span>
+        </div>
+        <progress id="boot-progress" max="100" value="0" aria-labelledby="boot-status"></progress>
+        <p class="boot-hint"><span>Petunjuk</span> Tekan <kbd>Tab</kbd> untuk buka Peta, Chat, dan Order.</p>
+        <button type="button" id="boot-retry" class="btn primary" hidden>Coba lagi</button>
+      </div>
+    </section>
     <div id="scare" class="hidden"><canvas id="scareCanvas" width="512" height="512"></canvas></div>
     <div id="debug" class="hidden"></div>
     <script type="module" src="/src/main.ts"></script>

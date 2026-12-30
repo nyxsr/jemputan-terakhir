@@ -4,6 +4,7 @@ import { applyPassengerLighting } from '../render/passengerLighting';
 import type { ArchId } from '../types';
 import { type Rng, pick } from '../rng';
 import { faceDepth, hairSculpt, headSculpt, jacketSculpt, joinParts, oval, sculptNormal } from './passengerModel';
+import { addScareExpression } from './passengerScare';
 
 export type PassengerLook = 'normal' | 'faceless' | 'silhouette' | 'reversed' | 'tall' | 'subtle';
 
@@ -37,6 +38,8 @@ export class PassengerRig {
   private readonly breathes: boolean;
   private readonly materials: THREE.Material[] = [];
   private readonly cameraLocal = new THREE.Vector3();
+  private readonly faceDetails = new THREE.Group();
+  private rideTellTime: number | null = null;
   private t = 0;
 
   constructor(readonly look: PassengerLook, rng: Rng) {
@@ -91,6 +94,8 @@ export class PassengerRig {
     add(this.head, skin, this.headGeometry(32));
     this.head.children[0].name = 'passenger-face';
     add(this.head, hair, hairSculpt(headWidth, (rng() - 0.5) * 0.36));
+    this.faceDetails.name = 'passenger-face-details';
+    this.head.add(this.faceDetails);
 
     if (!blank && !silhouette) {
       const eyeWhite = material({ color: 0xa8a19a, roughness: 0.32 });
@@ -118,13 +123,13 @@ export class PassengerRig {
           new THREE.Vector3(x + 0.017, y, faceDepth(x + 0.017, y, headWidth) - 0.0018),
         ), 9, 0.0019, 5, false));
       }
-      add(this.head, eyeWhite, ...eyes);
-      add(this.head, eyeDark, ...detail);
+      add(this.faceDetails, eyeWhite, ...eyes);
+      add(this.faceDetails, eyeDark, ...detail);
       const mouthY = -0.059;
       const mouthZ = faceDepth(0, mouthY, headWidth);
-      add(this.head, lip, ...lids,
+      add(this.faceDetails, lip, ...lids,
         oval(0.026, 0.0042, 0.0045, 16).translate(0, mouthY, mouthZ + 0.0007));
-      add(this.head, eyeDark, new THREE.TubeGeometry(new THREE.QuadraticBezierCurve3(
+      add(this.faceDetails, eyeDark, new THREE.TubeGeometry(new THREE.QuadraticBezierCurve3(
         new THREE.Vector3(-0.023, mouthY + 0.001, faceDepth(-0.023, mouthY, headWidth)),
         new THREE.Vector3(0, mouthY - 0.001, mouthZ - 0.007),
         new THREE.Vector3(0.023, mouthY + 0.001, faceDepth(0.023, mouthY, headWidth)),
@@ -166,16 +171,26 @@ export class PassengerRig {
     this.group.visible = false;
   }
 
-  portrait(): { group: THREE.Group; release(): void } {
+  scarePortrait(twin = false): { group: THREE.Group; height: number; release(): void } {
     const portrait = this.group.clone();
     portrait.visible = true;
     portrait.position.set(0, 0, 0);
-    portrait.rotation.set(0, this.yawOffset, 0);
+    portrait.rotation.set(0, 0, 0);
     portrait.traverse((part) => part.layers.set(0));
-    const face = portrait.getObjectByName('passenger-face') as THREE.Mesh;
+    const face = portrait.getObjectByName('passenger-face') as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
+    const head = face.parent!;
+    portrait.getObjectByName(this.faceDetails.name)!.visible = false;
     const sculpt = this.headGeometry(112, true);
     face.geometry = sculpt;
-    return { group: portrait, release: () => sculpt.dispose() };
+    const releaseExpression = addScareExpression(head, face, this.headWidth, this.look, twin);
+    return {
+      group: portrait,
+      height: this.look === 'tall' ? 1.91 : 1.54,
+      release: () => {
+        sculpt.dispose();
+        releaseExpression();
+      },
+    };
   }
 
   private headGeometry(segments: number, dense = false): THREE.BufferGeometry {
@@ -195,7 +210,12 @@ export class PassengerRig {
     for (const material of this.materials) material.dispose();
   }
 
-  update(dt: number, escalate: number, camWorld: THREE.Vector3, faceTracking: boolean): void {
+  queueRideTell(): void {
+    // The gesture starts after a short stretch of motion and only plays once per passenger.
+    this.rideTellTime ??= -0.65;
+  }
+
+  update(dt: number, escalate: number, camWorld: THREE.Vector3, faceTracking: boolean, moving = false): void {
     this.t += dt;
     if (this.breathes) {
       this.torso.scale.y = 1 + Math.sin(this.t * 2.3) * 0.025;
@@ -211,12 +231,22 @@ export class PassengerRig {
       }
     }
     if (this.look === 'subtle') {
-      this.head.rotation.z = 0.14 + escalate * 0.2;
       if (faceTracking) {
         this.group.worldToLocal(this.cameraLocal.copy(camWorld));
         const yaw = Math.atan2(-this.cameraLocal.x, -this.cameraLocal.z);
         this.head.rotation.y += (yaw * 0.15 - this.head.rotation.y) * Math.min(1, dt * 0.8);
       }
+    }
+    if (this.look === 'normal' || this.look === 'subtle') {
+      let tilt = 0;
+      if (this.rideTellTime !== null) {
+        if (moving || this.rideTellTime > 0) this.rideTellTime = Math.min(0.86, this.rideTellTime + dt);
+        const time = this.rideTellTime;
+        tilt = THREE.MathUtils.smoothstep(time, 0, 0.2) * (1 - THREE.MathUtils.smoothstep(time, 0.46, 0.86));
+      }
+      const restTilt = this.look === 'subtle' ? 0.14 + escalate * 0.2 : 0;
+      this.head.rotation.z = restTilt + tilt * 0.26;
+      this.head.rotation.x = tilt * -0.09;
     }
   }
 }

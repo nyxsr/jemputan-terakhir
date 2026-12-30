@@ -91,6 +91,7 @@ dan Chrome. Target preset Performance adalah p95 maksimal 22,2 ms dan median sek
 - Tolak / batalkan anomali: skor +. Mengantar anomali sampai selesai: **jumpscare + kehilangan 1 nyawa** (3 nyawa).
 - Kuota malam 1: **Rp 100.000**. Gagal kuota atau habis nyawa = ulangi malam.
 - Menatap penumpang terlalu lama itu berbahaya — dan anomali *menyadari kamu melihat*.
+- Begal bermotor bisa muncul acak saat berkendara menuju titik jemput atau tujuan. Buka jarak sampai **55 meter** untuk lolos. Kalau tersentuh, jumpscare langsung mengakhiri nyawa dan malam yang sama diulang otomatis.
 
 ## Pengembangan & parameter debug
 
@@ -109,6 +110,7 @@ URL params (untuk pengujian headless / screenshot):
 | `&tp=x,z` | teleport titik spawn ke koordinat dunia (inspeksi) |
 | `&debug` | overlay debug (fps, fase game, posisi) |
 | `&drive` | gas terkunci (uji motion blur / screenshot headless) |
+| `&begal` | paksa event begal setelah menerima order dan mulai berkendara |
 | `&plain` | render maju tanpa post-processing (bisect) |
 | `&nofog` / `&nobloom` / `&noblur` / `&nopud` | matikan satu efek (bisect) |
 | `&fogdebug=1..5` | inspeksi pass fog (1 = warna, 2 = depth, 3 = raw depth, 4 = faktor fog, 5 = jarak rekonstruksi /100) |
@@ -139,6 +141,7 @@ src/audio/synth.ts        # seluruh audio disintesis WebAudio (tanpa file audio)
 
 - Data peta: © **OpenStreetMap** contributors (Overpass API) — snapshot area Alun-Alun–Braga–Dipatiukur, Bandung.
 - Prop jalan: **NVIDIA SimReady Assets** ([huggingface.co/datasets/nvidia/simready-assets](https://huggingface.co/datasets/nvidia/simready-assets)), lisensi **CC-BY-4.0** — dikonversi OpenUSD→GLB oleh `scripts/fetch-simready.mjs` (usd-core + Pillow via uv); per-aset `LICENSE.txt` ikut di-commit di `public/assets/simready/<name>/`.
+- Motor begal memakai aset **`vehicle_scooter_white_a01`** dari NVIDIA SimReady. Orientasi model disesuaikan di game dan motor diberi lampu serta pengendara.
 
 ### Regenerasi aset SimReady
 

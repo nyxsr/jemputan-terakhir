@@ -35,11 +35,6 @@ export class Screens {
     this.clear();
   }
 
-  showLoading(text: string): void {
-    const el = this.screen();
-    el.innerHTML = `<div class="panel"><div class="radio-line">${text}</div></div>`;
-  }
-
   private graphicsControl(panel: HTMLElement, graphics: GraphicsChoice): void {
     const label = document.createElement('label');
     label.className = 'graphics-choice';

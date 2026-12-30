@@ -82,11 +82,11 @@ function faceRelief(x: number, y: number, z: number, blank: boolean): number {
 }
 
 /** Face surface in the head's local space, for seating the eyes and lips in the sculpt. */
-export function faceDepth(x: number, y: number, width: number): number {
+export function faceDepth(x: number, y: number, width: number, blank = false): number {
   const sy = y / 0.132;
   const sx = x / (width * jawWidth(sy));
   const sz = -Math.sqrt(Math.max(0, 1 - sx ** 2 - sy ** 2));
-  return sz * 0.104 - faceRelief(sx, sy, sz, false);
+  return sz * 0.104 - faceRelief(sx, sy, sz, blank);
 }
 
 export function headSculpt(blank: boolean, width: number, segments = 32, dense = false): THREE.BufferGeometry {
